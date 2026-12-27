@@ -51,7 +51,9 @@ pub fn live() -> Style {
 
 /// Ticket keys (ABC-123): bold so the eye finds them in a list.
 pub fn key() -> Style {
-    Style::default().fg(Color::Blue).add_modifier(Modifier::BOLD)
+    Style::default()
+        .fg(Color::Blue)
+        .add_modifier(Modifier::BOLD)
 }
 
 /// Durations: always the same colour so totals are easy to scan.

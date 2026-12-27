@@ -2,11 +2,14 @@
 //! result with the same rules as `klock pending edit`, so errors show before Enter.
 
 use crate::services::pending::{resolve_edit, PendingPatch, Times};
-use crate::tui::fmt::{parse_duration, short_minutes};
+use crate::tui::fmt::{colon_time, parse_duration, short_minutes};
 use crate::tui::modal::PendingEditDraft;
 
 /// The patch the form would send, and the times it would produce.
-pub fn preview(current: &Times, fields: &PendingEditDraft) -> Result<(PendingPatch, Times), String> {
+pub fn preview(
+    current: &Times,
+    fields: &PendingEditDraft,
+) -> Result<(PendingPatch, Times), String> {
     let start = fields.start.value().trim().to_string();
     let end = fields.end.value().trim().to_string();
     let hours_raw = fields.hours.value().trim().to_string();
@@ -33,6 +36,18 @@ pub fn preview(current: &Times, fields: &PendingEditDraft) -> Result<(PendingPat
     Ok((patch, times))
 }
 
+/// "09:00-10:30, 1h 30m", for the preview line.
+pub fn describe(times: &Times) -> String {
+    let duration = hours_field(times.hours);
+    match (&times.start, &times.end) {
+        (Some(s), Some(e)) => {
+            let next_day = if e < s { ", ends the next day" } else { "" };
+            format!("{}-{}, {duration}{next_day}", colon_time(s), colon_time(e))
+        }
+        _ => format!("{duration}, without a start and end time"),
+    }
+}
+
 /// The duration as the form shows it ("1h 30m"), from an entry's hours.
 pub fn hours_field(hours: f32) -> String {
     short_minutes(crate::services::audit::entry_minutes_of(hours))
@@ -49,7 +64,6 @@ mod tests {
             end: Input::new(end.into()),
             hours: Input::new(hours.into()),
             description: Input::new("desc".into()),
-            error: None,
             initial_start: "0900".into(),
             initial_end: "1000".into(),
             initial_hours: "1h 00m".into(),
@@ -94,7 +108,11 @@ mod tests {
     fn hours_field_round_trips_through_the_parser() {
         for h in [0.25f32, 1.0, 1.5, 7.75] {
             let text = hours_field(h);
-            assert_eq!(parse_duration(&text), Some((h * 60.0).round() as u32), "{text}");
+            assert_eq!(
+                parse_duration(&text),
+                Some((h * 60.0).round() as u32),
+                "{text}"
+            );
         }
     }
 }

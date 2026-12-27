@@ -231,7 +231,11 @@ mod tests {
 
     #[test]
     fn range_grows_to_fit_early_and_late_entries() {
-        let l = layout(&[s(6 * 60 + 30, 7 * 60), s(20 * 60, 21 * 60 + 15)], 60, None);
+        let l = layout(
+            &[s(6 * 60 + 30, 7 * 60), s(20 * 60, 21 * 60 + 15)],
+            60,
+            None,
+        );
         assert_eq!((l.from, l.to), (6 * 60, 22 * 60));
     }
 

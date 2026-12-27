@@ -116,12 +116,22 @@ pub fn hints(tab: Tab, tracking: bool) -> Vec<(&'static str, &'static str)> {
     };
     let mut h = match tab {
         Tab::Today => vec![session, ("[ ]", "day"), ("p", "push day")],
-        Tab::Pending => vec![("↑↓", "select"), ("e", "edit"), ("d", "remove"), ("p", "push day")],
+        Tab::Pending => vec![
+            ("↑↓", "select"),
+            ("e", "edit"),
+            ("d", "remove"),
+            ("p", "push day"),
+        ],
         Tab::Projects => vec![("↑↓", "select"), ("a", "link"), ("d", "unlink")],
         Tab::Settings => vec![("←→", "pane"), ("a", "log in"), ("d", "log out")],
     };
-    if tab == Tab::Today && !tracking {
-        h.insert(1, ("c", "continue"));
+    if tab == Tab::Today {
+        if tracking {
+            // Changing the day is refused while a session runs.
+            h.retain(|(key, _)| *key != "[ ]");
+        } else {
+            h.insert(1, ("c", "continue"));
+        }
     }
     h.push(("?", "help"));
     h.push(("q", "quit"));
@@ -188,7 +198,10 @@ mod tests {
 
     #[test]
     fn d_means_remove_only_where_something_is_selected() {
-        assert_eq!(action_for(Tab::Pending, key('d')), Some(Action::PendingRemove));
+        assert_eq!(
+            action_for(Tab::Pending, key('d')),
+            Some(Action::PendingRemove)
+        );
         assert_eq!(action_for(Tab::Today, key('d')), None);
     }
 

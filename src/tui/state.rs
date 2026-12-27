@@ -42,8 +42,16 @@ impl Tab {
 #[derive(Debug, Default)]
 pub struct TodayState {
     pub summary_rows: Vec<SummaryRow>,
-    pub summary_loading: bool,
+    /// The summary request in flight. A newer request (date change, push) replaces it,
+    /// so a slow answer for the old date can't end up on screen.
+    pub summary_req: Option<u64>,
     pub last_summary_fetch: Option<Instant>,
+}
+
+impl TodayState {
+    pub fn loading(&self) -> bool {
+        self.summary_req.is_some()
+    }
 }
 
 #[derive(Debug, Default)]

@@ -118,18 +118,6 @@ pub fn format_span(start: Option<&str>, end: Option<&str>) -> String {
     )
 }
 
-#[cfg(feature = "tui")]
-pub fn format_elapsed(d: chrono::Duration) -> String {
-    let total_minutes = d.num_minutes().max(0);
-    let h = total_minutes / 60;
-    let m = total_minutes % 60;
-    if h > 0 {
-        format!("{h}h {m:02}m")
-    } else {
-        format!("{m}m")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -8,10 +8,10 @@ use ratatui::Frame;
 
 use crate::config::models::{PendingEntry, Session};
 use crate::services::audit::{span, Note};
-use crate::tui::fmt::{minutes_of_day, session_start, short_minutes};
+use crate::tui::fmt::{colon_time, minutes_of_day, session_start, short_minutes};
 use crate::tui::theme;
 use crate::tui::widgets::timeline::{Kind, Slot};
-use crate::utils::time::{format_minutes, minutes_to_hhmm, MINUTES_PER_DAY};
+use crate::utils::time::{minutes_to_hhmm, MINUTES_PER_DAY};
 
 /// Glyph + word for an entry's push state. Fully pushed entries leave the queue, so a
 /// pending entry is either waiting or pushed to some of its clocks.
@@ -25,6 +25,25 @@ pub fn status(entry: &PendingEntry) -> (Span<'static>, Kind) {
     } else {
         (Span::styled("●", theme::ok()), Kind::Pushed)
     }
+}
+
+/// "queued", "1/2 pushed" or "pushed".
+pub fn status_word(entry: &PendingEntry) -> String {
+    let pushed = entry.pushed_clock_ids.len();
+    match status(entry).1 {
+        Kind::Partial => format!("{pushed}/{}", entry.clock_ids.len()),
+        Kind::Pushed => "pushed".into(),
+        _ => "queued".into(),
+    }
+}
+
+/// "09:30-10:45", "23:00-01:00+1", or dashes for a missing side.
+pub fn span_label(entry: &PendingEntry) -> String {
+    if let Some((s, e)) = span(entry) {
+        return format!("{}-{}", clock(s), clock(e));
+    }
+    let side = |t: &Option<String>| t.as_deref().map_or("--:--".to_string(), colon_time);
+    format!("{}-{}", side(&entry.start_time), side(&entry.end_time))
 }
 
 pub fn task_key(entry: &PendingEntry) -> &str {
@@ -63,39 +82,37 @@ pub fn now_on(date: NaiveDate) -> Option<u32> {
     (Local::now().date_naive() == date).then(|| minutes_of_day(Local::now()))
 }
 
-/// One audit note as a styled line. Warnings get "!", gaps a dim "·".
-pub fn note_line(note: &Note, indent: &'static str) -> Line<'static> {
-    let (glyph, style, text) = match note {
+/// One audit note in words.
+pub fn note_text(note: &Note) -> String {
+    match note {
         Note::Overlap {
             first,
             second,
             from,
             to,
-        } => (
-            "!",
-            theme::warn(),
-            format!(
-                "#{second} overlaps #{first} by {} ({}-{})",
-                short_minutes(to - from),
-                clock(*from),
-                clock(*to)
-            ),
+        } => format!(
+            "#{second} overlaps #{first} by {} ({}-{})",
+            short_minutes(to - from),
+            clock(*from),
+            clock(*to)
         ),
-        Note::Gap { from, to } => (
-            "·",
-            theme::muted(),
-            format!(
-                "gap {}-{} ({})",
-                clock(*from),
-                clock(*to),
-                format_minutes(to - from)
-            ),
+        Note::Gap { from, to } => format!(
+            "gap {}-{} ({})",
+            clock(*from),
+            clock(*to),
+            short_minutes(to - from)
         ),
-        Note::MissingTimes { idx } => (
-            "!",
-            theme::warn(),
-            format!("#{idx} has no start or end: select it and press e"),
-        ),
+        Note::MissingTimes { idx } => format!("#{idx} has no valid start and end"),
+    }
+}
+
+/// One audit note as a styled line. Warnings get "!", gaps a dim "·".
+pub fn note_line(note: &Note, indent: &'static str) -> Line<'static> {
+    let text = note_text(note);
+    let (glyph, style) = if note.is_warning() {
+        ("!", theme::warn())
+    } else {
+        ("·", theme::muted())
     };
     let text_style = if note.is_warning() {
         theme::text()

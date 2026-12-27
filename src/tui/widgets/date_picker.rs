@@ -65,9 +65,15 @@ mod tests {
         let d = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
         let mut s = DatePickerState::new(d);
         handle_key(&mut s, key(KeyCode::Up));
-        assert_eq!(s.resolve(), Ok(NaiveDate::from_ymd_opt(2026, 12, 18).unwrap()));
+        assert_eq!(
+            s.resolve(),
+            Ok(NaiveDate::from_ymd_opt(2026, 12, 18).unwrap())
+        );
         handle_key(&mut s, key(KeyCode::PageDown));
-        assert_eq!(s.resolve(), Ok(NaiveDate::from_ymd_opt(2026, 12, 11).unwrap()));
+        assert_eq!(
+            s.resolve(),
+            Ok(NaiveDate::from_ymd_opt(2026, 12, 11).unwrap())
+        );
     }
 
     #[test]

@@ -1,6 +1,9 @@
 mod app;
 mod draw;
+mod edit;
 mod event;
+mod fmt;
+mod forms;
 mod keymap;
 mod messages;
 mod modal;
@@ -8,6 +11,7 @@ mod services;
 mod state;
 mod tabs;
 mod terminal;
+mod theme;
 mod widgets;
 
 use tokio::sync::mpsc;

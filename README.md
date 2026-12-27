@@ -25,6 +25,8 @@ The terminal UI (`klock` with no subcommand) is off by default. To build it:
 cargo install --path . --features tui
 ```
 
+It has four tabs (Today, Pending, Projects, Settings). Press `?` for the keys of the current tab. Quitting leaves a running session running.
+
 ## Quick start
 
 ```sh

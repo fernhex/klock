@@ -8,15 +8,17 @@ use crate::services::pending::Times;
 use crate::services::projects::{ClockOption, IntegrationKind};
 use crate::tui::theme::Tone;
 use crate::tui::widgets::date_picker::DatePickerState;
+use crate::tui::widgets::fuzzy_select;
 
 #[derive(Debug, Clone)]
 pub enum Modal {
     Confirm(Confirm),
-    /// A result to read (the push report). Any key closes it.
+    /// A result to read (the push report). ↑/↓ scroll when it doesn't fit.
     Message {
         title: String,
         tone: Tone,
         lines: Vec<MessageLine>,
+        scroll: usize,
     },
     Help,
     EditPending(Box<EditPending>),
@@ -137,7 +139,33 @@ pub struct TaskPicker {
     pub searched: String,
     pub state: ListState,
     pub loading: bool,
+    /// Why the last board search failed. Enter tries again.
+    pub error: Option<String>,
     pub req_id: u64,
+}
+
+impl TaskPicker {
+    /// Recomputes the matches after the query or the results changed. Results of a board
+    /// search for exactly this query all stay: the board matches more than plain text.
+    pub fn refilter(&mut self) {
+        let same = self.query.value().trim() == self.searched.trim();
+        self.filtered = if same {
+            (0..self.results.len()).collect()
+        } else {
+            let labels: Vec<String> = self
+                .results
+                .iter()
+                .map(|t| format!("{} {} {}", t.key, t.title, t.status))
+                .collect();
+            fuzzy_select::recompute(&labels, self.query.value().trim())
+        };
+        self.state.select((!self.filtered.is_empty()).then_some(0));
+    }
+
+    /// The typed text hasn't been searched on the board yet, or the search failed.
+    pub fn can_search(&self) -> bool {
+        !self.loading && (self.error.is_some() || self.query.value().trim() != self.searched.trim())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -276,7 +304,6 @@ pub struct PendingEditDraft {
     pub end: Input,
     pub hours: Input,
     pub description: Input,
-    pub error: Option<String>,
     /// Field values when the dialog opened. Only changed fields go into the patch,
     /// so an untouched hours field doesn't conflict with a new start or end.
     pub initial_start: String,

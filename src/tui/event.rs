@@ -22,7 +22,7 @@ pub struct EventBus {
 
 impl EventBus {
     pub fn new(results: mpsc::Receiver<ServiceResult>) -> Self {
-        let mut tick = interval(Duration::from_millis(1000));
+        let mut tick = interval(Duration::from_millis(250));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         Self {
             events: EventStream::new(),

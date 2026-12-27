@@ -203,7 +203,10 @@ mod tests {
         assert_eq!(relative_day(today, today), "today");
         assert_eq!(relative_day(today.pred_opt().unwrap(), today), "yesterday");
         assert_eq!(relative_day(today.succ_opt().unwrap(), today), "tomorrow");
-        assert_eq!(relative_day(NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(), today), "");
+        assert_eq!(
+            relative_day(NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(), today),
+            ""
+        );
     }
 
     fn session(created: DateTime<Local>, start: Option<&str>) -> Session {
@@ -224,7 +227,10 @@ mod tests {
     fn session_start_uses_the_typed_time() {
         let created = Local.with_ymd_and_hms(2026, 12, 17, 10, 0, 30).unwrap();
         let start = session_start(&session(created, Some("0915")));
-        assert_eq!(start, Local.with_ymd_and_hms(2026, 12, 17, 9, 15, 0).unwrap());
+        assert_eq!(
+            start,
+            Local.with_ymd_and_hms(2026, 12, 17, 9, 15, 0).unwrap()
+        );
         assert_eq!(session_start(&session(created, None)), created);
     }
 
@@ -232,6 +238,9 @@ mod tests {
     fn typed_start_after_creation_is_the_previous_day() {
         let created = Local.with_ymd_and_hms(2026, 12, 17, 0, 10, 0).unwrap();
         let start = session_start(&session(created, Some("2350")));
-        assert_eq!(start, Local.with_ymd_and_hms(2026, 12, 16, 23, 50, 0).unwrap());
+        assert_eq!(
+            start,
+            Local.with_ymd_and_hms(2026, 12, 16, 23, 50, 0).unwrap()
+        );
     }
 }

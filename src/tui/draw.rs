@@ -1,99 +1,137 @@
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use chrono::Local;
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Tabs};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use crate::tui::app::App;
+use crate::tui::fmt::{day_label, hms, session_start};
+use crate::tui::keymap;
 use crate::tui::state::Tab;
-use crate::tui::tabs;
-use crate::tui::widgets::{overlay, status_bar, toast};
+use crate::tui::widgets::{dialog, overlay, toast};
+use crate::tui::{tabs, theme};
+
+pub const MIN_WIDTH: u16 = 60;
+pub const MIN_HEIGHT: u16 = 16;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
-    let layout = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Min(5),
-            Constraint::Length(1),
-        ])
-        .split(area);
-
-    draw_title_bar(frame, app, layout[0]);
-    tabs::draw_active(frame, app, layout[1]);
-
-    let hints = if app.modals.is_empty() {
-        tabs::keybindings_hint(app)
-    } else {
-        vec![
-            ("Enter", "confirm"),
-            ("Esc", "cancel"),
-            ("Tab", "next field"),
-        ]
-    };
-    let hint_refs: Vec<(&str, &str)> = hints.iter().map(|(k, v)| (*k, *v)).collect();
-    status_bar::draw(frame, layout[2], &hint_refs);
-
-    if !app.modals.is_empty() {
-        overlay::draw(frame, app, area);
+    if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
+        draw_too_small(frame, area);
+        return;
     }
-    if let Some(t) = &app.toast {
-        if !t.is_expired() {
-            toast::draw(frame, t, area);
-        }
+    let [header, body, status] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+
+    draw_header(frame, app, header);
+    tabs::draw_active(frame, app, body);
+    draw_status_bar(frame, app, status);
+    overlay::draw(frame, app, area);
+    if let Some(t) = app.toast.as_ref().filter(|t| !t.is_expired()) {
+        toast::draw(frame, t, area);
     }
 }
 
-fn draw_title_bar(frame: &mut Frame, app: &App, area: Rect) {
-    let titles: Vec<Line> = Tab::ALL
-        .iter()
-        .map(|t| {
-            Line::from(Span::styled(
-                format!(" {} ", t.title()),
-                Style::default().add_modifier(Modifier::BOLD),
-            ))
-        })
-        .collect();
-    let block = Block::default()
-        .borders(Borders::BOTTOM)
-        .title(Line::from(vec![
-            Span::styled(
-                " klock ",
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
+fn draw_too_small(frame: &mut Frame, area: Rect) {
+    let lines = vec![
+        Line::styled("Terminal too small", theme::bold()),
+        Line::styled(
+            format!(
+                "{}x{}, need {MIN_WIDTH}x{MIN_HEIGHT}",
+                area.width, area.height
             ),
-            Span::raw("  modern time tracker"),
-        ]));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    let tabs_widget = Tabs::new(titles)
-        .select(app.tab.index())
-        .highlight_style(
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )
-        .divider("");
-    let layout = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(0), Constraint::Length(30)])
-        .split(inner);
-    frame.render_widget(tabs_widget, layout[0]);
-
-    let right = Paragraph::new(Line::from(vec![
-        Span::styled("date: ", Style::default().fg(Color::DarkGray)),
-        Span::styled(
-            app.active_date.format("%Y-%m-%d").to_string(),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
+            theme::muted(),
         ),
-    ]))
-    .alignment(ratatui::layout::Alignment::Right);
-    frame.render_widget(right, layout[1]);
+    ];
+    frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), area);
+}
+
+fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
+    let [top, rule] = Layout::vertical([Constraint::Length(1); 2]).areas(area);
+    let mut spans = vec![Span::styled(" klock ", theme::badge()), Span::raw(" ")];
+    for tab in Tab::ALL {
+        let queued = app.pending.entries.len();
+        let title = if tab == Tab::Pending && queued > 0 {
+            format!(" {} {queued} ", tab.title())
+        } else {
+            format!(" {} ", tab.title())
+        };
+        let style = if tab == app.tab {
+            theme::tab_active()
+        } else {
+            theme::tab_inactive()
+        };
+        spans.push(Span::styled(title, style));
+    }
+    let left = Line::from(spans);
+    let room = (top.width as usize).saturating_sub(left.width() + 1);
+    frame.render_widget(Paragraph::new(left), top);
+    frame.render_widget(
+        Paragraph::new("─".repeat(rule.width as usize)).style(theme::muted()),
+        rule,
+    );
+    // The most detailed version that fits: ticket, timer and date, down to just the date.
+    if let Some(line) = header_right(app).into_iter().find(|l| l.width() <= room) {
+        frame.render_widget(Paragraph::new(line).alignment(Alignment::Right), top);
+    }
+}
+
+fn header_right(app: &App) -> Vec<Line<'static>> {
+    // Another day than today is easy to forget, so it stands out.
+    let date = if app.active_date == Local::now().date_naive() {
+        Span::styled(format!("{} ", day_label(app.active_date)), theme::muted())
+    } else {
+        Span::styled(format!("! {} ", day_label(app.active_date)), theme::warn())
+    };
+    let Some(s) = &app.session else {
+        return vec![
+            Line::from(vec![Span::styled("idle  ", theme::muted()), date.clone()]),
+            Line::from(date),
+        ];
+    };
+    let timer = hms(Local::now() - session_start(s));
+    let key = s.task_key.as_deref().unwrap_or(&s.task_id);
+    vec![
+        Line::from(vec![
+            Span::styled(format!("● {key} {timer}  "), theme::live()),
+            date.clone(),
+        ]),
+        Line::from(vec![
+            Span::styled(format!("● {timer}  "), theme::live()),
+            date.clone(),
+        ]),
+        Line::from(date),
+    ]
+}
+
+fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect) {
+    let busy = app
+        .busy_label()
+        .map(|l| format!("{} {l} ", app.spinner.glyph()));
+    let busy_w = busy.as_ref().map_or(0, |b| Line::raw(b.as_str()).width());
+    if let Some(b) = busy {
+        frame.render_widget(
+            Paragraph::new(Line::styled(b, theme::accent())).alignment(Alignment::Right),
+            area,
+        );
+    }
+    // Dialogs carry their own key hints.
+    if !app.modals.is_empty() {
+        return;
+    }
+    let room = (area.width as usize).saturating_sub(busy_w + 1);
+    let mut hints = keymap::hints(app.tab, app.session.is_some());
+    // Help and quit come last and always stay; drop the ones before them if needed.
+    while dialog::hints_width(&hints) > room && hints.len() > 2 {
+        hints.remove(hints.len() - 3);
+    }
+    let rect = Rect {
+        width: room as u16,
+        ..area
+    };
+    frame.render_widget(Paragraph::new(Line::from(dialog::hint_spans(&hints))), rect);
 }

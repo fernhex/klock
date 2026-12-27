@@ -21,7 +21,13 @@ pub enum ServiceCommand {
         req_id: u64,
         stop_time: String,
     },
+    /// Push one date, or every date with `None`.
     PushPending {
+        req_id: u64,
+        date: Option<NaiveDate>,
+    },
+    /// Find the ticket tracked most recently, for "continue".
+    FindLastTask {
         req_id: u64,
     },
     EditPending {
@@ -94,7 +100,6 @@ pub enum ClockChoice {
 pub enum ServiceResult {
     SummaryReady {
         req_id: u64,
-        date: NaiveDate,
         rows: Vec<SummaryRow>,
     },
     SessionStarted {
@@ -131,6 +136,11 @@ pub enum ServiceResult {
     TasksFound {
         req_id: u64,
         results: Vec<RemoteTask>,
+    },
+    LastTask {
+        req_id: u64,
+        /// Project code and ticket, or `None` when nothing was tracked yet.
+        last: Option<(String, RemoteTask)>,
     },
     Error {
         req_id: u64,

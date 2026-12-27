@@ -1,32 +1,38 @@
 use std::collections::HashMap;
 
-use chrono::NaiveDate;
+use chrono::{Duration, Local, NaiveDate};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::ListState;
 use tokio::sync::mpsc;
 use tui_input::Input;
 
-use crate::config::models::{AppConfig, PendingStore, Session};
-use crate::services::pending::PendingPatch;
+use crate::boards::RemoteTask;
+use crate::config::models::{AppConfig, PendingEntry, PendingStore, Session};
+use crate::services::audit::{audit, clocks_of, entry_minutes, entry_minutes_of};
+use crate::services::pending::{PushReport, Times};
 use crate::services::projects::{clock_options_for, ClockOption, IntegrationKind};
 use crate::services::sessions::{build_session, first_board_for_project, resolve_project};
 use crate::tui::event::Event;
+use crate::tui::fmt::{count, day_label, day_label_long, short_minutes};
 use crate::tui::keymap::Action;
 use crate::tui::messages::{ClockChoice, ServiceCommand, ServiceResult};
 use crate::tui::modal::{
-    AuthDraft, AuthFieldFocus, ConfirmAction, EditPendingFocus, IntegrationRef, Modal,
-    PendingEditDraft, SessionDraft,
+    AuthDraft, AuthFieldFocus, Confirm, ConfirmAction, EditPending, EditPendingFocus,
+    IntegrationRef, LineKind, MessageLine, Modal, PendingEditDraft, SessionDraft, TaskPicker,
 };
 use crate::tui::state::{
-    clamp_list_state, clamp_table_state, DashboardState, PendingUiState, ProjectsState,
-    SettingsFocus, SettingsState, Tab,
+    clamp_list_state, PendingUiState, ProjectsState, SettingsFocus, SettingsState, Tab, TodayState,
 };
+use crate::tui::tabs::common::{note_text, span_label, task_key};
+use crate::tui::tabs::pending::display_order;
+use crate::tui::theme::Tone;
 use crate::tui::widgets::date_picker::{self, DatePickerState};
 use crate::tui::widgets::spinner::SpinnerState;
-use crate::tui::widgets::time_input::TimeInputState;
 use crate::tui::widgets::toast::Toast;
-use crate::tui::widgets::{fuzzy_select, scroll_list, text_input, time_input};
+use crate::tui::widgets::{scroll_list, text_input};
+use crate::tui::{edit, forms};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InflightKind {
     FetchSummary,
     StartSession,
@@ -37,6 +43,7 @@ pub enum InflightKind {
     SetActiveDate,
     SearchProjects,
     SearchTasks,
+    FindLastTask,
     AddProject,
     RemoveProjectIntegration,
     AuthLogin,
@@ -50,7 +57,7 @@ pub struct App {
     pub active_date: NaiveDate,
 
     pub tab: Tab,
-    pub dashboard: DashboardState,
+    pub today: TodayState,
     pub projects: ProjectsState,
     pub pending_ui: PendingUiState,
     pub settings_ui: SettingsState,
@@ -66,6 +73,10 @@ pub struct App {
     pub should_quit: bool,
 }
 
+fn first_selected() -> ListState {
+    ListState::default().with_selected(Some(0))
+}
+
 impl App {
     pub fn new(
         cmd_tx: mpsc::Sender<ServiceCommand>,
@@ -74,13 +85,13 @@ impl App {
         session: Option<Session>,
         active_date: NaiveDate,
     ) -> Self {
-        Self {
+        let mut app = Self {
             config,
-            pending,
+            pending: PendingStore::default(),
             session,
             active_date,
-            tab: Tab::Dashboard,
-            dashboard: DashboardState::default(),
+            tab: Tab::Today,
+            today: TodayState::default(),
             projects: ProjectsState::default(),
             pending_ui: PendingUiState::default(),
             settings_ui: SettingsState::default(),
@@ -91,7 +102,9 @@ impl App {
             next_req_id: 0,
             cmd_tx,
             should_quit: false,
-        }
+        };
+        app.set_pending(pending);
+        app
     }
 
     pub fn is_running(&self) -> bool {
@@ -109,19 +122,89 @@ impl App {
         self.inflight.remove(&req_id);
     }
 
-    fn send(&self, cmd: ServiceCommand) {
-        let tx = self.cmd_tx.clone();
-        tokio::spawn(async move {
-            let _ = tx.send(cmd).await;
-        });
+    fn is_inflight(&self, kind: InflightKind) -> bool {
+        self.inflight.values().any(|k| *k == kind)
     }
 
-    pub fn kickoff_summary_fetch(&mut self) {
-        if self.dashboard.summary_loading {
+    /// What the status bar says while a slow request runs.
+    pub fn busy_label(&self) -> Option<&'static str> {
+        if self.is_inflight(InflightKind::PushPending) {
+            Some("pushing")
+        } else if self.is_inflight(InflightKind::FetchSummary) {
+            Some("reading clocks")
+        } else {
+            None
+        }
+    }
+
+    /// A push rewrites the queue file when it finishes, so anything that changes the queue
+    /// has to wait for it, and a push has to wait for a change being saved.
+    fn queue_is_busy(&mut self) -> bool {
+        let busy = self.inflight.values().any(|k| {
+            matches!(
+                k,
+                InflightKind::PushPending
+                    | InflightKind::EditPending
+                    | InflightKind::RemovePending
+                    | InflightKind::StopSession
+            )
+        });
+        if busy {
+            self.toast = Some(Toast::warn(
+                "The queue is being pushed or saved. Try again when it is done.",
+            ));
+        }
+        busy
+    }
+
+    fn send(&mut self, cmd: ServiceCommand) {
+        if self.cmd_tx.try_send(cmd).is_err() {
+            // The request never left: forget it, or the app would wait for it forever.
+            self.inflight.remove(&self.next_req_id);
+            self.toast = Some(Toast::error("Too many requests at once. Try again."));
+        }
+    }
+
+    /// Replaces the queue and keeps the selection on the same entry. If that entry is gone,
+    /// the one that took its place is selected.
+    fn set_pending(&mut self, store: PendingStore) {
+        let selected = self.pending_ui.selected;
+        let old_pos = display_order(&self.pending.entries)
+            .iter()
+            .position(|i| Some(*i) == selected);
+        self.pending = store;
+        let order = display_order(&self.pending.entries);
+        if selected.is_some_and(|s| order.contains(&s)) {
             return;
         }
+        self.pending_ui.selected = match old_pos {
+            Some(p) => order.get(p).or(order.last()).copied(),
+            None => audit(&self.pending.entries, Some(self.active_date))
+                .first()
+                .map(|d| d.entries[0].idx)
+                .or(order.first().copied()),
+        };
+    }
+
+    fn selected_entry(&self) -> Option<&PendingEntry> {
+        let idx = self.pending_ui.selected?;
+        self.pending.entries.iter().find(|e| e.idx == idx)
+    }
+
+    /// Reads the logged time for the active date, unless that is already happening.
+    pub fn kickoff_summary_fetch(&mut self) {
+        if !self.today.loading() {
+            self.refetch_summary();
+        }
+    }
+
+    /// Reads it again even if a request is running: that one is for old data.
+    fn refetch_summary(&mut self) {
+        if let Some(stale) = self.today.summary_req.take() {
+            self.cancel_inflight(stale);
+        }
         let req_id = self.issue_req(InflightKind::FetchSummary);
-        self.dashboard.summary_loading = true;
+        self.today.summary_req = Some(req_id);
         self.send(ServiceCommand::FetchSummary {
             req_id,
             date: self.active_date,
@@ -139,28 +222,30 @@ impl App {
 
     fn tick(&mut self) {
         self.spinner.advance();
-        if let Some(t) = &self.toast {
-            if t.is_expired() {
-                self.toast = None;
-            }
+        if self.toast.as_ref().is_some_and(|t| t.is_expired()) {
+            self.toast = None;
         }
     }
 
-    fn on_key(&mut self, key: crossterm::event::KeyEvent) {
+    fn on_key(&mut self, key: KeyEvent) {
         if !self.modals.is_empty() {
             self.handle_modal_key(key);
             return;
         }
-        if self.handle_tab_nav_key(key) {
+        // Ctrl and Alt combinations are never list movement.
+        if !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            && self.handle_tab_nav_key(key)
+        {
             return;
         }
-        let action = crate::tui::keymap::action_for(self.tab, key);
-        if let Some(a) = action {
+        if let Some(a) = crate::tui::keymap::action_for(self.tab, key) {
             self.dispatch_action(a);
         }
     }
 
-    fn handle_tab_nav_key(&mut self, key: crossterm::event::KeyEvent) -> bool {
+    fn handle_tab_nav_key(&mut self, key: KeyEvent) -> bool {
         match self.tab {
             Tab::Settings => {
                 let (state, len) = match self.settings_ui.focus {
@@ -174,55 +259,54 @@ impl App {
                 scroll_list::handle_key(state, key, len)
             }
             Tab::Pending => {
-                let len = self.pending.entries.len();
-                if len == 0 {
-                    return false;
+                let order = display_order(&self.pending.entries);
+                let pos = order
+                    .iter()
+                    .position(|i| Some(*i) == self.pending_ui.selected);
+                let mut rows = ListState::default().with_selected(pos);
+                let handled = scroll_list::handle_key(&mut rows, key, order.len());
+                if handled {
+                    self.pending_ui.selected = rows.selected().map(|i| order[i]);
                 }
-                use crossterm::event::KeyCode;
-                let cur = self
-                    .pending_ui
-                    .table_state
-                    .selected()
-                    .unwrap_or(0)
-                    .min(len - 1);
-                let new = match key.code {
-                    KeyCode::Char('j') | KeyCode::Down => (cur + 1).min(len - 1),
-                    KeyCode::Char('k') | KeyCode::Up => cur.saturating_sub(1),
-                    KeyCode::Char('g') | KeyCode::Home => 0,
-                    KeyCode::Char('G') | KeyCode::End => len - 1,
-                    KeyCode::PageDown => (cur + 10).min(len - 1),
-                    KeyCode::PageUp => cur.saturating_sub(10),
-                    _ => return false,
-                };
-                self.pending_ui.table_state.select(Some(new));
-                true
+                handled
             }
             Tab::Projects => {
                 let len = self.config.projects.len();
                 scroll_list::handle_key(&mut self.projects.list_state, key, len)
             }
-            _ => false,
+            Tab::Today => false,
         }
     }
 
-    fn handle_modal_key(&mut self, key: crossterm::event::KeyEvent) {
-        use crossterm::event::KeyCode;
-        let Some(top) = self.modals.last() else {
+    fn handle_modal_key(&mut self, key: KeyEvent) {
+        let Some(top) = self.modals.last_mut() else {
             return;
         };
         match top {
-            Modal::Confirm { on_confirm, .. } => match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                    let action = on_confirm.clone();
-                    self.modals.pop();
-                    self.run_confirm_action(action);
-                }
-                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+            Modal::Confirm(c) => match key.code {
+                KeyCode::Char('y' | 'Y') => self.accept_confirm(),
+                KeyCode::Enter if c.enter_confirms => self.accept_confirm(),
+                KeyCode::Char('n' | 'N') | KeyCode::Esc => {
                     self.modals.pop();
                 }
                 _ => {}
             },
-            Modal::EditPending { .. } => self.handle_edit_pending_key(key),
+            Modal::Message { scroll, lines, .. } => match key.code {
+                KeyCode::Down | KeyCode::Char('j') => {
+                    // A line can wrap, so allow more than one step per line. Drawing
+                    // stops at the end.
+                    *scroll = (*scroll + 1).min(lines.len() * 4);
+                }
+                KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+                KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q' | ' ') => {
+                    self.modals.pop();
+                }
+                _ => {}
+            },
+            Modal::Help => {
+                self.modals.pop();
+            }
+            Modal::EditPending(_) => self.handle_edit_pending_key(key),
             Modal::AddProjectCode { .. } => self.handle_add_project_code_key(key),
             Modal::AddProjectKind { .. } => self.handle_add_project_kind_key(key),
             Modal::AddProjectPickBoard { .. } => self.handle_add_project_pick_board_key(key),
@@ -233,11 +317,9 @@ impl App {
             }
             Modal::PickIntegrationToRemove { .. } => self.handle_pick_integration_key(key),
             Modal::PickProject { .. } => self.handle_pick_project_key(key),
-            Modal::SearchTaskQuery { .. } => self.handle_search_task_query_key(key),
-            Modal::SearchTaskResults { .. } => self.handle_search_task_results_key(key),
-            Modal::TimeStart { .. } => self.handle_time_start_key(key),
-            Modal::TimeEnd { .. } => self.handle_time_end_key(key),
-            Modal::StopTime { .. } => self.handle_stop_time_key(key),
+            Modal::TaskPicker(_) => self.handle_task_picker_key(key),
+            Modal::StartForm { .. } => self.handle_start_form_key(key),
+            Modal::StopForm { .. } => self.handle_stop_form_key(key),
             Modal::AuthBoardPlatform { .. } => self.handle_auth_board_platform_key(key),
             Modal::AuthClockPlatform { .. } => self.handle_auth_clock_platform_key(key),
             Modal::AuthLoginForm { .. } => self.handle_auth_login_form_key(key),
@@ -245,9 +327,14 @@ impl App {
         }
     }
 
-    fn handle_date_picker_key(&mut self, key: crossterm::event::KeyEvent) {
-        use crossterm::event::KeyCode;
-        let Some(Modal::DatePicker { state }) = self.modals.last_mut() else {
+    fn accept_confirm(&mut self) {
+        if let Some(Modal::Confirm(c)) = self.modals.pop() {
+            self.run_confirm_action(c.on_confirm);
+        }
+    }
+
+    fn handle_date_picker_key(&mut self, key: KeyEvent) {
+        let Some(Modal::DatePicker { state, .. }) = self.modals.last_mut() else {
             return;
         };
         match key.code {
@@ -257,8 +344,7 @@ impl App {
             KeyCode::Enter => match state.resolve() {
                 Ok(date) => {
                     self.modals.pop();
-                    let req_id = self.issue_req(InflightKind::SetActiveDate);
-                    self.send(ServiceCommand::SetActiveDate { req_id, date });
+                    self.set_date(date);
                 }
                 Err(e) => {
                     state.error = Some(e);
@@ -270,8 +356,28 @@ impl App {
         }
     }
 
-    fn handle_auth_board_platform_key(&mut self, key: crossterm::event::KeyEvent) {
-        use crossterm::event::KeyCode;
+    fn set_date(&mut self, date: NaiveDate) {
+        // One at a time: the next step counts from the date this one saves.
+        if date == self.active_date || self.is_inflight(InflightKind::SetActiveDate) {
+            return;
+        }
+        let req_id = self.issue_req(InflightKind::SetActiveDate);
+        self.send(ServiceCommand::SetActiveDate { req_id, date });
+    }
+
+    /// `[`, `]` and `t`. Refused while tracking, because the session would move too; the
+    /// date dialog says so and still allows it.
+    fn step_date(&mut self, date: NaiveDate) {
+        if self.session.is_some() && date != self.active_date {
+            self.toast = Some(Toast::warn(
+                "A session is running and would move to that day. Stop it first, or press D to move it.",
+            ));
+            return;
+        }
+        self.set_date(date);
+    }
+
+    fn handle_auth_board_platform_key(&mut self, key: KeyEvent) {
         let Some(Modal::AuthBoardPlatform { state }) = self.modals.last_mut() else {
             return;
         };
@@ -301,8 +407,7 @@ impl App {
         }
     }
 
-    fn handle_auth_clock_platform_key(&mut self, key: crossterm::event::KeyEvent) {
-        use crossterm::event::KeyCode;
+    fn handle_auth_clock_platform_key(&mut self, key: KeyEvent) {
         let Some(Modal::AuthClockPlatform { state }) = self.modals.last_mut() else {
             return;
         };
@@ -332,8 +437,7 @@ impl App {
         }
     }
 
-    fn handle_auth_login_form_key(&mut self, key: crossterm::event::KeyEvent) {
-        use crossterm::event::KeyCode;
+    fn handle_auth_login_form_key(&mut self, key: KeyEvent) {
         let Some(Modal::AuthLoginForm {
             draft,
             focus,
@@ -374,8 +478,7 @@ impl App {
         }
     }
 
-    fn handle_pick_project_key(&mut self, key: crossterm::event::KeyEvent) {
-        use crossterm::event::KeyCode;
+    fn handle_pick_project_key(&mut self, key: KeyEvent) {
         let Some(Modal::PickProject { state }) = self.modals.last_mut() else {
             return;
         };
@@ -390,23 +493,8 @@ impl App {
                 }
                 let idx = state.selected().unwrap_or(0).min(len - 1);
                 let code = self.config.projects[idx].code.clone();
-                let cfg = &self.config;
-                let board_id = match resolve_project(cfg, &code)
-                    .and_then(|p| first_board_for_project(cfg, p))
-                {
-                    Ok(b) => b.id.clone(),
-                    Err(e) => {
-                        self.toast = Some(Toast::error(e.to_string()));
-                        self.modals.pop();
-                        return;
-                    }
-                };
                 self.modals.pop();
-                self.modals.push(Modal::SearchTaskQuery {
-                    project_code: code,
-                    board_id,
-                    input: Input::default(),
-                });
+                self.open_task_picker(code);
             }
             _ => {
                 scroll_list::handle_key(state, key, len);
@@ -414,90 +502,97 @@ impl App {
         }
     }
 
-    fn handle_search_task_query_key(&mut self, key: crossterm::event::KeyEvent) {
-        use crossterm::event::KeyCode;
-        let Some(Modal::SearchTaskQuery {
-            project_code,
-            board_id,
-            input,
-        }) = self.modals.last_mut()
-        else {
-            return;
-        };
-        match key.code {
-            KeyCode::Esc => {
-                self.modals.pop();
-            }
-            KeyCode::Enter => {
-                let query = input.value().to_string();
-                let project_code = project_code.clone();
-                let board_id = board_id.clone();
-                self.modals.pop();
-                let req_id = self.issue_req(InflightKind::SearchTasks);
-                let mut s = ListState::default();
-                s.select(Some(0));
-                self.modals.push(Modal::SearchTaskResults {
-                    project_code: project_code.clone(),
-                    board_id,
-                    results: Vec::new(),
-                    filtered: Vec::new(),
-                    query: Input::default(),
-                    state: s,
-                    loading: true,
-                    req_id,
-                });
-                self.send(ServiceCommand::SearchTasks {
-                    req_id,
-                    project_code,
-                    query,
-                });
-            }
-            _ => {
-                text_input::handle_key(input, key);
+    /// The board tickets of `code` come from, or a toast saying why there is none.
+    fn board_for(&mut self, code: &str) -> Option<String> {
+        let board = resolve_project(&self.config, code)
+            .and_then(|p| first_board_for_project(&self.config, p))
+            .map(|b| b.id.clone());
+        match board {
+            Ok(id) => Some(id),
+            Err(e) => {
+                self.toast = Some(Toast::error(e.to_string()));
+                None
             }
         }
     }
 
-    fn handle_search_task_results_key(&mut self, key: crossterm::event::KeyEvent) {
-        use crossterm::event::KeyCode;
-        let Some(Modal::SearchTaskResults {
+    /// Opens the picker and lists my open tickets straight away.
+    fn open_task_picker(&mut self, project_code: String) {
+        let Some(board_id) = self.board_for(&project_code) else {
+            return;
+        };
+        self.modals.push(Modal::TaskPicker(Box::new(TaskPicker {
             project_code,
             board_id,
-            results,
-            filtered,
-            query,
-            state,
+            results: Vec::new(),
+            filtered: Vec::new(),
+            query: Input::default(),
+            searched: String::new(),
+            state: ListState::default(),
+            loading: false,
+            error: None,
+            req_id: 0,
+        })));
+        self.search_board();
+    }
+
+    /// Searches the board for the picker's text, replacing a search still running.
+    fn search_board(&mut self) {
+        let req_id = self.issue_req(InflightKind::SearchTasks);
+        let Some(Modal::TaskPicker(p)) = self.modals.last_mut() else {
+            self.cancel_inflight(req_id);
+            return;
+        };
+        let stale = std::mem::replace(&mut p.req_id, req_id);
+        p.searched = p.query.value().trim().to_string();
+        p.loading = true;
+        p.error = None;
+        p.results.clear();
+        p.refilter();
+        let cmd = ServiceCommand::SearchTasks {
             req_id,
-            ..
-        }) = self.modals.last_mut()
-        else {
+            project_code: p.project_code.clone(),
+            query: p.searched.clone(),
+        };
+        self.cancel_inflight(stale);
+        self.send(cmd);
+    }
+
+    fn handle_task_picker_key(&mut self, key: KeyEvent) {
+        let Some(Modal::TaskPicker(p)) = self.modals.last_mut() else {
             return;
         };
         match key.code {
             KeyCode::Esc => {
-                let stale = *req_id;
+                let stale = p.req_id;
                 self.modals.pop();
                 self.cancel_inflight(stale);
             }
+            KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.search_board();
+            }
             KeyCode::Enter => {
-                if filtered.is_empty() {
-                    return;
+                let picked = p
+                    .state
+                    .selected()
+                    .and_then(|i| p.filtered.get(i))
+                    .and_then(|i| p.results.get(*i))
+                    .cloned();
+                match picked {
+                    Some(task) => {
+                        let draft = SessionDraft {
+                            project_code: p.project_code.clone(),
+                            board_id: p.board_id.clone(),
+                            task,
+                        };
+                        let stale = p.req_id;
+                        self.modals.pop();
+                        self.cancel_inflight(stale);
+                        self.open_start_form(draft);
+                    }
+                    None if p.can_search() => self.search_board(),
+                    None => {}
                 }
-                let sel = state.selected().unwrap_or(0).min(filtered.len() - 1);
-                let task = results[filtered[sel]].clone();
-                let draft = SessionDraft {
-                    project_code: project_code.clone(),
-                    board_id: board_id.clone(),
-                    task,
-                    start_hhmm: None,
-                };
-                let stale = *req_id;
-                self.modals.pop();
-                self.cancel_inflight(stale);
-                self.modals.push(Modal::TimeStart {
-                    draft,
-                    input: TimeInputState::new(""),
-                });
             }
             KeyCode::Up
             | KeyCode::Down
@@ -505,67 +600,34 @@ impl App {
             | KeyCode::PageDown
             | KeyCode::Home
             | KeyCode::End => {
-                scroll_list::handle_key(state, key, filtered.len());
+                scroll_list::handle_key(&mut p.state, key, p.filtered.len());
             }
             _ => {
-                let handled = text_input::handle_key(query, key);
-                if handled {
-                    let labels: Vec<String> = results
-                        .iter()
-                        .map(|t| format!("{} {} {}", t.key, t.title, t.status))
-                        .collect();
-                    *filtered = fuzzy_select::recompute(&labels, query.value());
-                    if state
-                        .selected()
-                        .map(|i| i >= filtered.len())
-                        .unwrap_or(true)
-                    {
-                        state.select(if filtered.is_empty() { None } else { Some(0) });
-                    }
+                let before = p.query.value().to_string();
+                text_input::handle_key(&mut p.query, key);
+                // Moving the cursor keeps the selection; only new text filters again.
+                if p.query.value() != before {
+                    p.refilter();
                 }
             }
         }
     }
 
-    fn handle_time_start_key(&mut self, key: crossterm::event::KeyEvent) {
-        use crossterm::event::KeyCode;
-        let Some(Modal::TimeStart { draft, input }) = self.modals.last_mut() else {
-            return;
-        };
-        match key.code {
-            KeyCode::Esc => {
-                self.modals.pop();
-            }
-            KeyCode::Enter => {
-                let raw = input.input.value().to_string();
-                let hhmm = if raw.trim().is_empty() {
-                    crate::utils::time::hhmm_from_now()
-                } else {
-                    match input.resolve() {
-                        Ok(s) => s,
-                        Err(e) => {
-                            input.error = Some(e);
-                            return;
-                        }
-                    }
-                };
-                let mut new_draft = draft.clone();
-                new_draft.start_hhmm = Some(hhmm);
-                self.modals.pop();
-                self.modals.push(Modal::TimeEnd {
-                    draft: new_draft,
-                    input: TimeInputState::new(""),
-                });
-            }
-            _ => {
-                time_input::handle_key(input, key);
-            }
-        }
+    fn open_start_form(&mut self, draft: SessionDraft) {
+        self.modals.push(Modal::StartForm {
+            draft,
+            start: Input::default(),
+            error: None,
+        });
     }
 
-    fn handle_time_end_key(&mut self, key: crossterm::event::KeyEvent) {
-        use crossterm::event::KeyCode;
-        let Some(Modal::TimeEnd { draft, input }) = self.modals.last_mut() else {
+    fn handle_start_form_key(&mut self, key: KeyEvent) {
+        let Some(Modal::StartForm {
+            draft,
+            start,
+            error,
+        }) = self.modals.last_mut()
+        else {
             return;
         };
         match key.code {
@@ -573,50 +635,41 @@ impl App {
                 self.modals.pop();
             }
             KeyCode::Enter => {
-                let raw = input.input.value().to_string();
-                let end_hhmm = if raw.trim().is_empty() {
-                    None
-                } else {
-                    match input.resolve() {
-                        Ok(s) => Some(s),
-                        Err(e) => {
-                            input.error = Some(e);
-                            return;
-                        }
+                let hhmm = match forms::start_time(start.value()) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        *error = Some(e);
+                        return;
                     }
                 };
-                let draft = draft.clone();
-                let start_hhmm = draft.start_hhmm.clone();
-                self.modals.pop();
-
-                let cfg = &self.config;
-                let project = match resolve_project(cfg, &draft.project_code) {
-                    Ok(p) => p.clone(),
+                let project = match resolve_project(&self.config, &draft.project_code) {
+                    Ok(p) => p,
                     Err(e) => {
-                        self.toast = Some(Toast::error(e.to_string()));
+                        *error = Some(e.to_string());
                         return;
                     }
                 };
                 let session = build_session(
-                    &project,
-                    draft.board_id,
-                    draft.task,
-                    start_hhmm,
-                    end_hhmm,
+                    project,
+                    draft.board_id.clone(),
+                    draft.task.clone(),
+                    Some(hhmm),
+                    None,
                     self.active_date,
                 );
+                self.modals.pop();
                 let req_id = self.issue_req(InflightKind::StartSession);
                 self.send(ServiceCommand::StartSession { req_id, session });
             }
             _ => {
-                time_input::handle_key(input, key);
+                text_input::handle_key(start, key);
+                *error = None;
             }
         }
     }
 
-    fn handle_stop_time_key(&mut self, key: crossterm::event::KeyEvent) {
-        use crossterm::event::KeyCode;
-        let Some(Modal::StopTime { input }) = self.modals.last_mut() else {
+    fn handle_stop_form_key(&mut self, key: KeyEvent) {
+        let Some(Modal::StopForm { input, error }) = self.modals.last_mut() else {
             return;
         };
         match key.code {
@@ -624,92 +677,68 @@ impl App {
                 self.modals.pop();
             }
             KeyCode::Enter => {
-                let stop_time = match input.resolve() {
-                    Ok(s) => s,
+                let Some(session) = &self.session else {
+                    self.modals.pop();
+                    return;
+                };
+                let stop_time = match forms::stop_time(session, input.value()) {
+                    Ok((t, _)) => t,
                     Err(e) => {
-                        input.error = Some(e);
+                        *error = Some(e);
                         return;
                     }
                 };
                 self.modals.pop();
+                if self.queue_is_busy() {
+                    return;
+                }
                 let req_id = self.issue_req(InflightKind::StopSession);
                 self.send(ServiceCommand::StopSession { req_id, stop_time });
             }
             _ => {
-                time_input::handle_key(input, key);
+                text_input::handle_key(input, key);
+                *error = None;
             }
         }
     }
 
-    fn handle_edit_pending_key(&mut self, key: crossterm::event::KeyEvent) {
-        use crossterm::event::KeyCode;
-        let Some(Modal::EditPending { idx, fields, focus }) = self.modals.last_mut() else {
+    fn handle_edit_pending_key(&mut self, key: KeyEvent) {
+        let Some(Modal::EditPending(e)) = self.modals.last_mut() else {
             return;
         };
         match key.code {
             KeyCode::Esc => {
                 self.modals.pop();
             }
-            KeyCode::Tab => {
-                *focus = focus.next();
-            }
-            KeyCode::BackTab => {
-                *focus = focus.prev();
-            }
+            KeyCode::Tab | KeyCode::Down => e.focus = e.focus.next(),
+            KeyCode::BackTab | KeyCode::Up => e.focus = e.focus.prev(),
             KeyCode::Enter => {
-                let hours_s = fields.hours.value().trim().to_string();
-                let start_s = fields.start.value().trim().to_string();
-                let end_s = fields.end.value().trim().to_string();
-                let desc_s = fields.description.value().to_string();
-                let idx = *idx;
-
-                let hours = if hours_s == fields.initial_hours {
-                    None
-                } else {
-                    match hours_s.parse::<f32>() {
-                        Ok(h) if h > 0.0 && h < 24.0 => Some(h),
-                        _ => {
-                            fields.error = Some("Hours must be a positive number < 24".into());
-                            return;
-                        }
-                    }
-                };
-                if !start_s.is_empty() && crate::utils::time::parse_hhmm(&start_s).is_err() {
-                    fields.error = Some("Start must be HHMM".into());
+                // The dialog already shows why an edit is invalid, so just stay open.
+                let Ok((patch, _)) = edit::preview(&e.current, &e.fields) else {
                     return;
-                }
-                if !end_s.is_empty() && crate::utils::time::parse_hhmm(&end_s).is_err() {
-                    fields.error = Some("End must be HHMM".into());
-                    return;
-                }
-
-                let patch = PendingPatch {
-                    hours,
-                    start: (start_s != fields.initial_start).then_some(start_s),
-                    end: (end_s != fields.initial_end).then_some(end_s),
-                    description: Some(desc_s),
-                    task: None,
                 };
+                let idx = e.idx;
                 self.modals.pop();
+                if self.queue_is_busy() {
+                    return;
+                }
                 let req_id = self.issue_req(InflightKind::EditPending);
                 self.send(ServiceCommand::EditPending { req_id, idx, patch });
             }
             _ => {
-                let input = match focus {
-                    EditPendingFocus::Hours => &mut fields.hours,
-                    EditPendingFocus::Start => &mut fields.start,
-                    EditPendingFocus::End => &mut fields.end,
-                    EditPendingFocus::Description => &mut fields.description,
+                let input = match e.focus {
+                    EditPendingFocus::Hours => &mut e.fields.hours,
+                    EditPendingFocus::Start => &mut e.fields.start,
+                    EditPendingFocus::End => &mut e.fields.end,
+                    EditPendingFocus::Description => &mut e.fields.description,
                 };
                 text_input::handle_key(input, key);
-                fields.error = None;
             }
         }
     }
 
-    fn handle_add_project_code_key(&mut self, key: crossterm::event::KeyEvent) {
-        use crossterm::event::KeyCode;
-        let Some(Modal::AddProjectCode { input }) = self.modals.last_mut() else {
+    fn handle_add_project_code_key(&mut self, key: KeyEvent) {
+        let Some(Modal::AddProjectCode { input, error }) = self.modals.last_mut() else {
             return;
         };
         match key.code {
@@ -719,7 +748,7 @@ impl App {
             KeyCode::Enter => {
                 let code = input.value().trim().to_string();
                 if code.is_empty() {
-                    self.toast = Some(Toast::warn("Project code required"));
+                    *error = Some("Type a project code.".into());
                     return;
                 }
                 self.modals.pop();
@@ -734,12 +763,12 @@ impl App {
             }
             _ => {
                 text_input::handle_key(input, key);
+                *error = None;
             }
         }
     }
 
-    fn handle_add_project_kind_key(&mut self, key: crossterm::event::KeyEvent) {
-        use crossterm::event::KeyCode;
+    fn handle_add_project_kind_key(&mut self, key: KeyEvent) {
         let Some(Modal::AddProjectKind { code, state }) = self.modals.last_mut() else {
             return;
         };
@@ -756,8 +785,9 @@ impl App {
                     // Board flow
                     let boards = self.config.boards.clone();
                     if boards.is_empty() {
-                        self.toast =
-                            Some(Toast::error("No board integrations. Run auth login first."));
+                        self.toast = Some(Toast::error(
+                            "No boards yet. Log in on the Settings tab first.",
+                        ));
                         return;
                     }
                     let mut s = ListState::default();
@@ -772,7 +802,7 @@ impl App {
                     let options = clock_options_for(&self.config, &code);
                     if options.is_empty() {
                         self.toast = Some(Toast::error(
-                            "No clock integrations available. Run auth login first.",
+                            "No clocks yet. Log in on the Settings tab first.",
                         ));
                         return;
                     }
@@ -791,8 +821,7 @@ impl App {
         }
     }
 
-    fn handle_add_project_pick_board_key(&mut self, key: crossterm::event::KeyEvent) {
-        use crossterm::event::KeyCode;
+    fn handle_add_project_pick_board_key(&mut self, key: KeyEvent) {
         let Some(Modal::AddProjectPickBoard {
             code,
             options,
@@ -826,8 +855,7 @@ impl App {
         }
     }
 
-    fn handle_add_project_pick_clock_key(&mut self, key: crossterm::event::KeyEvent) {
-        use crossterm::event::KeyCode;
+    fn handle_add_project_pick_clock_key(&mut self, key: KeyEvent) {
         let Some(Modal::AddProjectPickClock {
             code,
             options,
@@ -867,8 +895,7 @@ impl App {
         }
     }
 
-    fn handle_add_project_search_query_key(&mut self, key: crossterm::event::KeyEvent) {
-        use crossterm::event::KeyCode;
+    fn handle_add_project_search_query_key(&mut self, key: KeyEvent) {
         let Some(Modal::AddProjectSearchQuery {
             code,
             board_id,
@@ -909,8 +936,7 @@ impl App {
         }
     }
 
-    fn handle_add_project_search_results_key(&mut self, key: crossterm::event::KeyEvent) {
-        use crossterm::event::KeyCode;
+    fn handle_add_project_search_results_key(&mut self, key: KeyEvent) {
         let Some(Modal::AddProjectSearchResults {
             code,
             board_id,
@@ -952,8 +978,7 @@ impl App {
         }
     }
 
-    fn handle_pick_integration_key(&mut self, key: crossterm::event::KeyEvent) {
-        use crossterm::event::KeyCode;
+    fn handle_pick_integration_key(&mut self, key: KeyEvent) {
         let Some(Modal::PickIntegrationToRemove {
             code,
             options,
@@ -975,16 +1000,8 @@ impl App {
                 let picked = options[idx].clone();
                 let code = code.clone();
                 self.modals.pop();
-                let (title, body) = build_unlink_confirm(&code, &picked, &self.pending);
-                self.modals.push(Modal::Confirm {
-                    title,
-                    body,
-                    on_confirm: ConfirmAction::RemoveProjectIntegration {
-                        code,
-                        kind: picked.kind,
-                        id: picked.id,
-                    },
-                });
+                let confirm = build_unlink_confirm(code, picked, &self.pending);
+                self.modals.push(Modal::Confirm(confirm));
             }
             _ => {
                 scroll_list::handle_key(state, key, len);
@@ -994,14 +1011,19 @@ impl App {
 
     fn run_confirm_action(&mut self, action: ConfirmAction) {
         match action {
-            ConfirmAction::Quit => self.should_quit = true,
             ConfirmAction::RemovePending(idx) => {
+                if self.queue_is_busy() {
+                    return;
+                }
                 let req_id = self.issue_req(InflightKind::RemovePending);
                 self.send(ServiceCommand::RemovePending { req_id, idx });
             }
-            ConfirmAction::PushAllPending => {
+            ConfirmAction::PushPending(date) => {
+                if self.queue_is_busy() {
+                    return;
+                }
                 let req_id = self.issue_req(InflightKind::PushPending);
-                self.send(ServiceCommand::PushPending { req_id });
+                self.send(ServiceCommand::PushPending { req_id, date });
             }
             ConfirmAction::RemoveProjectIntegration { code, kind, id } => {
                 let req_id = self.issue_req(InflightKind::RemoveProjectIntegration);
@@ -1024,35 +1046,42 @@ impl App {
     }
 
     fn dispatch_action(&mut self, action: Action) {
+        // An old message would cover the dialog this may open.
+        self.toast = None;
         match action {
-            Action::Quit => {
-                if self.session.is_some() {
-                    self.modals.push(Modal::Confirm {
-                        title: "Quit klock?".into(),
-                        body: "Discard the running session and quit?".into(),
-                        on_confirm: ConfirmAction::Quit,
-                    });
-                } else {
-                    self.should_quit = true;
-                }
-            }
+            Action::Quit => self.quit(),
+            Action::Help => self.modals.push(Modal::Help),
             Action::NextTab => self.tab = self.tab.next(),
             Action::PrevTab => self.tab = self.tab.prev(),
             Action::JumpTab(t) => self.tab = t,
             Action::Refresh => self.kickoff_summary_fetch(),
-            Action::StartSessionFlow => self.open_start_session_flow(),
-            Action::StopSessionFlow => self.open_stop_session_flow(),
-            Action::SetDateFlow => {
-                self.modals.push(Modal::DatePicker {
-                    state: DatePickerState::new(self.active_date),
-                });
+            Action::StartSession => self.open_start_session(),
+            Action::ContinueLast => self.continue_last(),
+            Action::StopSession => self.open_stop_session(),
+            Action::PickDate => self.modals.push(Modal::DatePicker {
+                state: DatePickerState::new(self.active_date),
+                session_running: self.session.is_some(),
+            }),
+            Action::PrevDay => self.step_date(self.active_date - Duration::days(1)),
+            Action::NextDay => self.step_date(self.active_date + Duration::days(1)),
+            Action::Today => self.step_date(Local::now().date_naive()),
+            Action::PushDay => {
+                let date = match self.tab {
+                    Tab::Pending => self.selected_entry().map(|e| e.date),
+                    _ => Some(self.active_date),
+                };
+                match date {
+                    Some(d) => self.open_confirm_push(Some(d)),
+                    None => self.toast = Some(Toast::info("Nothing to push.")),
+                }
             }
+            Action::PushAll => self.open_confirm_push(None),
             Action::PendingEdit => self.open_edit_pending(),
             Action::PendingRemove => self.open_confirm_remove_pending(),
-            Action::PendingPushAll => self.open_confirm_push_all(),
             Action::ProjectsAdd => {
                 self.modals.push(Modal::AddProjectCode {
                     input: Input::default(),
+                    error: None,
                 });
             }
             Action::ProjectsRemove => self.open_pick_integration(),
@@ -1064,6 +1093,18 @@ impl App {
             Action::SettingsFocusClocks => {
                 self.settings_ui.focus = SettingsFocus::Clocks;
             }
+        }
+    }
+
+    /// The session is on disk and keeps running, so quitting needs no question. A push is
+    /// different: stopping halfway leaves worklogs klock has no record of.
+    fn quit(&mut self) {
+        if self.is_inflight(InflightKind::PushPending) {
+            self.toast = Some(Toast::warn(
+                "A push is still running. Wait for it, or press Ctrl-c to quit anyway.",
+            ));
+        } else {
+            self.should_quit = true;
         }
     }
 
@@ -1081,148 +1122,231 @@ impl App {
     }
 
     fn open_settings_logout(&mut self) {
-        match self.settings_ui.focus {
-            SettingsFocus::Boards => {
-                if self.config.boards.is_empty() {
-                    return;
-                }
-                let idx = self
-                    .settings_ui
-                    .board_state
-                    .selected()
-                    .unwrap_or(0)
-                    .min(self.config.boards.len() - 1);
-                let board = &self.config.boards[idx];
-                let id = board.id.clone();
-                let email = board.email.clone();
-                self.modals.push(Modal::Confirm {
-                    title: format!("Logout board '{id}'?"),
-                    body: format!("Remove {email} credentials from keyring and config."),
-                    on_confirm: ConfirmAction::LogoutBoard(id),
-                });
-            }
-            SettingsFocus::Clocks => {
-                if self.config.clocks.is_empty() {
-                    return;
-                }
-                let idx = self
-                    .settings_ui
-                    .clock_state
-                    .selected()
-                    .unwrap_or(0)
-                    .min(self.config.clocks.len() - 1);
-                let clock = &self.config.clocks[idx];
-                let id = clock.id.clone();
-                let email = clock.email.clone();
-                self.modals.push(Modal::Confirm {
-                    title: format!("Logout clock '{id}'?"),
-                    body: format!("Remove {email} credentials from keyring and config."),
-                    on_confirm: ConfirmAction::LogoutClock(id),
-                });
-            }
-        }
+        let picked = match self.settings_ui.focus {
+            SettingsFocus::Boards => self
+                .settings_ui
+                .board_state
+                .selected()
+                .and_then(|i| self.config.boards.get(i))
+                .map(|b| (&b.id, &b.email, ConfirmAction::LogoutBoard(b.id.clone()))),
+            SettingsFocus::Clocks => self
+                .settings_ui
+                .clock_state
+                .selected()
+                .and_then(|i| self.config.clocks.get(i))
+                .map(|c| (&c.id, &c.email, ConfirmAction::LogoutClock(c.id.clone()))),
+        };
+        let Some((id, email, on_confirm)) = picked else {
+            return;
+        };
+        let confirm = Confirm {
+            title: format!("Log out of {id}?"),
+            body: vec![MessageLine::new(
+                LineKind::Normal,
+                format!("Removes {email} from the config and its token from the keyring."),
+            )],
+            tone: Tone::Danger,
+            verb: "log out",
+            enter_confirms: false,
+            on_confirm,
+        };
+        self.modals.push(Modal::Confirm(confirm));
     }
 
-    fn open_start_session_flow(&mut self) {
-        if self.session.is_some() {
-            self.toast = Some(Toast::warn("Session already active — stop it first."));
-            return;
-        }
-        if self.config.projects.is_empty() {
-            self.toast = Some(Toast::error(
-                "No projects configured. Add one on the Projects tab.",
+    /// False, with a toast, when a session is running or about to.
+    fn can_start(&mut self) -> bool {
+        if self.session.is_some() || self.is_inflight(InflightKind::StartSession) {
+            self.toast = Some(Toast::warn(
+                "A session is already running. Press x to stop it first.",
             ));
-            return;
+            return false;
         }
-        let mut s = ListState::default();
-        s.select(Some(0));
-        self.modals.push(Modal::PickProject { state: s });
+        true
     }
 
-    fn open_stop_session_flow(&mut self) {
-        if self.session.is_none() {
-            self.toast = Some(Toast::info("No active session."));
+    fn open_start_session(&mut self) {
+        if !self.can_start() {
             return;
         }
-        self.modals.push(Modal::StopTime {
-            input: TimeInputState::new("now"),
+        match self.config.projects.as_slice() {
+            [] => {
+                self.toast = Some(Toast::error(
+                    "No projects yet. Link one on the Projects tab (3).",
+                ));
+            }
+            [only] => {
+                let code = only.code.clone();
+                self.open_task_picker(code);
+            }
+            _ => self.modals.push(Modal::PickProject {
+                state: first_selected(),
+            }),
+        }
+    }
+
+    fn continue_last(&mut self) {
+        if !self.can_start() || self.is_inflight(InflightKind::FindLastTask) {
+            return;
+        }
+        let req_id = self.issue_req(InflightKind::FindLastTask);
+        self.send(ServiceCommand::FindLastTask { req_id });
+    }
+
+    fn on_last_task(&mut self, last: Option<(String, RemoteTask)>) {
+        // Something else was opened while the files were read: leave it alone.
+        if !self.modals.is_empty() || self.session.is_some() {
+            return;
+        }
+        let Some((project_code, task)) = last else {
+            self.toast = Some(Toast::info("Nothing to continue yet. Press s to start."));
+            return;
+        };
+        if let Some(board_id) = self.board_for(&project_code) {
+            self.open_start_form(SessionDraft {
+                project_code,
+                board_id,
+                task,
+            });
+        }
+    }
+
+    fn open_stop_session(&mut self) {
+        if self.session.is_none() {
+            self.toast = Some(Toast::info("No session is running."));
+            return;
+        }
+        if self.queue_is_busy() {
+            return;
+        }
+        self.modals.push(Modal::StopForm {
+            input: Input::default(),
+            error: None,
         });
     }
 
     fn open_edit_pending(&mut self) {
-        if self.pending.entries.is_empty() {
+        let Some(entry) = self.selected_entry() else {
             return;
-        }
-        let idx_sel = self
-            .pending_ui
-            .table_state
-            .selected()
-            .unwrap_or(0)
-            .min(self.pending.entries.len() - 1);
-        let entry = &self.pending.entries[idx_sel];
+        };
         if !entry.pushed_clock_ids.is_empty() {
-            self.toast = Some(Toast::warn(
-                "Entry has partial pushes — remove it or finish push instead of editing.",
-            ));
+            let msg = format!(
+                "#{} is already on {}, so it can't be edited here. Press p to finish the push, or d to remove it.",
+                entry.idx,
+                entry.pushed_clock_ids.join(", ")
+            );
+            self.toast = Some(Toast::warn(msg));
             return;
         }
-        let initial_hours = format!("{:.2}", entry.hours);
+        let initial_hours = edit::hours_field(entry.hours);
         let initial_start = entry.start_time.clone().unwrap_or_default();
         let initial_end = entry.end_time.clone().unwrap_or_default();
-        let fields = PendingEditDraft {
-            hours: Input::new(initial_hours.clone()),
-            start: Input::new(initial_start.clone()),
-            end: Input::new(initial_end.clone()),
-            description: Input::new(entry.description.clone()),
-            error: None,
-            initial_hours,
-            initial_start,
-            initial_end,
-        };
-        self.modals.push(Modal::EditPending {
+        let modal = EditPending {
             idx: entry.idx,
-            fields,
-            focus: EditPendingFocus::Hours,
-        });
+            task_label: format!("[{}] {}", task_key(entry), entry.task_title),
+            date: entry.date,
+            current: Times {
+                start: entry.start_time.clone(),
+                end: entry.end_time.clone(),
+                hours: entry.hours,
+            },
+            fields: PendingEditDraft {
+                hours: Input::new(initial_hours.clone()),
+                start: Input::new(initial_start.clone()),
+                end: Input::new(initial_end.clone()),
+                description: Input::new(entry.description.clone()),
+                initial_hours,
+                initial_start,
+                initial_end,
+            },
+            focus: EditPendingFocus::Start,
+        };
+        self.modals.push(Modal::EditPending(Box::new(modal)));
     }
 
     fn open_confirm_remove_pending(&mut self) {
-        if self.pending.entries.is_empty() {
+        let Some(entry) = self.selected_entry() else {
             return;
+        };
+        let mut body = vec![
+            MessageLine::new(
+                LineKind::Normal,
+                format!("[{}] {}", task_key(entry), entry.task_title),
+            ),
+            MessageLine::new(
+                LineKind::Muted,
+                format!(
+                    "{}, {}, {}",
+                    day_label_long(entry.date),
+                    span_label(entry),
+                    short_minutes(entry_minutes(entry))
+                ),
+            ),
+        ];
+        if !entry.pushed_clock_ids.is_empty() {
+            body.push(MessageLine::new(
+                LineKind::Warn,
+                format!(
+                    "Already on {}. Removing it here doesn't delete it there.",
+                    entry.pushed_clock_ids.join(", ")
+                ),
+            ));
         }
-        let idx_sel = self
-            .pending_ui
-            .table_state
-            .selected()
-            .unwrap_or(0)
-            .min(self.pending.entries.len() - 1);
-        let entry = &self.pending.entries[idx_sel];
-        let title = format!("Remove pending #{}?", entry.idx);
-        let body = format!(
-            "{} — {:.2}h on {}",
-            entry.task_key.clone().unwrap_or_else(|| "?".into()),
-            entry.hours,
-            entry.date
-        );
-        let entry_idx = entry.idx;
-        self.modals.push(Modal::Confirm {
-            title,
+        let confirm = Confirm {
+            title: format!("Remove #{}?", entry.idx),
             body,
-            on_confirm: ConfirmAction::RemovePending(entry_idx),
-        });
+            tone: Tone::Danger,
+            verb: "remove",
+            enter_confirms: false,
+            on_confirm: ConfirmAction::RemovePending(entry.idx),
+        };
+        self.modals.push(Modal::Confirm(confirm));
     }
 
-    fn open_confirm_push_all(&mut self) {
-        if self.pending.entries.is_empty() {
-            self.toast = Some(Toast::info("Nothing to push."));
+    /// Asks before pushing one date, or every date with `None`.
+    fn open_confirm_push(&mut self, date: Option<NaiveDate>) {
+        if self.queue_is_busy() {
             return;
         }
-        let n = self.pending.entries.len();
-        self.modals.push(Modal::Confirm {
-            title: "Push all pending?".into(),
-            body: format!("Push {} entry(ies) to their linked clocks?", n),
-            on_confirm: ConfirmAction::PushAllPending,
-        });
+        let days = audit(&self.pending.entries, date);
+        if days.is_empty() {
+            let msg = match date {
+                Some(d) => format!("Nothing queued for {}.", day_label(d)),
+                None => "Nothing to push.".to_string(),
+            };
+            self.toast = Some(Toast::info(msg));
+            return;
+        }
+        let mut body = Vec::new();
+        let mut warned = false;
+        for day in &days {
+            body.push(MessageLine::new(
+                LineKind::Normal,
+                format!(
+                    "{}: {}, {}, to {}",
+                    day_label_long(day.date),
+                    count(day.entries.len(), "entry", "entries"),
+                    short_minutes(day.total_minutes),
+                    clocks_of(&day.entries).join(", ")
+                ),
+            ));
+            for note in day.notes.iter().filter(|n| n.is_warning()) {
+                warned = true;
+                body.push(MessageLine::new(LineKind::Warn, note_text(note)));
+            }
+        }
+        let title = match date {
+            Some(d) => format!("Push {}?", day_label(d)),
+            None => "Push every day?".to_string(),
+        };
+        let confirm = Confirm {
+            title,
+            body,
+            tone: if warned { Tone::Warning } else { Tone::Normal },
+            verb: "push",
+            enter_confirms: true,
+            on_confirm: ConfirmAction::PushPending(date),
+        };
+        self.modals.push(Modal::Confirm(confirm));
     }
 
     fn open_pick_integration(&mut self) {
@@ -1284,20 +1408,38 @@ impl App {
             return; // stale
         }
         match msg {
-            ServiceResult::SummaryReady { date, rows, .. } => {
-                if date == self.active_date {
-                    self.dashboard.summary_rows = rows;
-                    self.dashboard.summary_loading = false;
-                    self.dashboard.last_summary_fetch = Some(std::time::Instant::now());
-                }
+            ServiceResult::SummaryReady { rows, .. } => {
+                self.today.summary_req = None;
+                self.today.summary_rows = rows;
+                self.today.last_summary_fetch = Some(std::time::Instant::now());
             }
             ServiceResult::Error { message, .. } => {
-                self.dashboard.summary_loading = false;
+                if self.today.summary_req == Some(req_id) {
+                    self.today.summary_req = None;
+                }
+                // The picker shows the error itself, where a toast would cover its keys.
+                if let Some(Modal::TaskPicker(p)) = self.modals.last_mut() {
+                    if p.req_id == req_id {
+                        p.loading = false;
+                        p.error = Some(message);
+                        return;
+                    }
+                }
+                // A failed search ends in the dialog too, or it would spin forever.
+                for modal in &mut self.modals {
+                    match modal {
+                        Modal::AddProjectSearchResults {
+                            req_id: r, loading, ..
+                        } if *r == req_id => *loading = false,
+                        _ => {}
+                    }
+                }
                 self.toast = Some(Toast::error(message));
             }
             ServiceResult::SessionStarted { session, .. } => {
+                let key = session.task_key.as_deref().unwrap_or(&session.task_id);
+                self.toast = Some(Toast::success(format!("Tracking {key}")));
                 self.session = Some(session);
-                self.toast = Some(Toast::success("Session started"));
             }
             ServiceResult::SessionStopped {
                 queued_idx,
@@ -1305,38 +1447,25 @@ impl App {
                 pending,
                 ..
             } => {
-                self.pending = pending;
                 self.session = None;
+                self.set_pending(pending);
+                self.pending_ui.selected = Some(queued_idx);
                 self.toast = Some(Toast::success(format!(
-                    "Queued #{queued_idx} — {hours:.2}h"
+                    "Queued #{queued_idx}, {}",
+                    short_minutes(entry_minutes_of(hours))
                 )));
-                clamp_table_state(&mut self.pending_ui.table_state, self.pending.entries.len());
             }
             ServiceResult::PendingChanged { store, .. } => {
-                self.pending = store;
-                self.toast = Some(Toast::success("Pending updated"));
-                clamp_table_state(&mut self.pending_ui.table_state, self.pending.entries.len());
+                self.set_pending(store);
+                self.toast = Some(Toast::success("Queue updated"));
+                self.refetch_summary();
             }
             ServiceResult::PushReportReady { report, store, .. } => {
-                self.pending = store;
-                let msg = if !report.errors.is_empty() {
-                    format!(
-                        "{} pushed, {} partial, {} error(s)",
-                        report.fully,
-                        report.partial,
-                        report.errors.len()
-                    )
-                } else if report.partial > 0 {
-                    format!("{} fully pushed, {} partial", report.fully, report.partial)
-                } else {
-                    format!("{} pushed", report.fully)
-                };
-                if report.errors.is_empty() {
-                    self.toast = Some(Toast::success(msg));
-                } else {
-                    self.toast = Some(Toast::warn(msg));
-                }
-                clamp_table_state(&mut self.pending_ui.table_state, self.pending.entries.len());
+                let message = push_report_message(&report, &self.pending);
+                self.set_pending(store);
+                // Under an open dialog: it shows once that one closes.
+                self.modals.insert(0, message);
+                self.refetch_summary();
             }
             ServiceResult::ConfigChanged { config, .. } => {
                 self.config = config;
@@ -1356,12 +1485,20 @@ impl App {
                 ) {
                     self.modals.pop();
                 }
-                self.toast = Some(Toast::success("Config updated"));
+                self.toast = Some(Toast::success("Saved"));
+                // The linked clocks may be different now.
+                self.refetch_summary();
             }
             ServiceResult::ActiveDateChanged { date, .. } => {
                 self.active_date = date;
-                self.kickoff_summary_fetch();
+                if let Some(s) = &mut self.session {
+                    s.active_date = date;
+                }
+                self.today.summary_rows.clear();
+                self.today.last_summary_fetch = None;
+                self.refetch_summary();
             }
+            ServiceResult::LastTask { last, .. } => self.on_last_task(last),
             ServiceResult::ProjectsFound { req_id, results } => {
                 if let Some(Modal::AddProjectSearchResults {
                     req_id: modal_req,
@@ -1381,31 +1518,69 @@ impl App {
                 }
             }
             ServiceResult::TasksFound { req_id, results } => {
-                if let Some(Modal::SearchTaskResults {
-                    req_id: modal_req,
-                    results: r,
-                    filtered,
-                    query,
-                    state,
-                    loading,
-                    ..
-                }) = self.modals.last_mut()
-                {
-                    if *modal_req == req_id {
-                        *r = results;
-                        *loading = false;
-                        let labels: Vec<String> = r
-                            .iter()
-                            .map(|t| format!("{} {} {}", t.key, t.title, t.status))
-                            .collect();
-                        *filtered = fuzzy_select::recompute(&labels, query.value());
-                        if state.selected().is_none() && !filtered.is_empty() {
-                            state.select(Some(0));
-                        }
+                if let Some(Modal::TaskPicker(p)) = self.modals.last_mut() {
+                    if p.req_id == req_id {
+                        p.results = results;
+                        p.loading = false;
+                        p.refilter();
                     }
                 }
             }
         }
+    }
+}
+
+/// The push result: counts, then every entry that needs a look. `before` is the queue as
+/// it was, because pushed entries are gone from the new one.
+fn push_report_message(report: &PushReport, before: &PendingStore) -> Modal {
+    let label = |idx: u32| match before.entries.iter().find(|e| e.idx == idx) {
+        Some(e) => format!("#{idx} {}", task_key(e)),
+        None => format!("#{idx}"),
+    };
+    let mut lines = Vec::new();
+    if report.fully > 0 {
+        lines.push(MessageLine::new(
+            LineKind::Ok,
+            format!("{} pushed", count(report.fully, "entry", "entries")),
+        ));
+    }
+    for (idx, clock) in &report.already_there {
+        lines.push(MessageLine::new(
+            LineKind::Muted,
+            format!(
+                "{} was already on {clock}, so it wasn't posted again.",
+                label(*idx)
+            ),
+        ));
+    }
+    for (idx, error) in &report.errors {
+        lines.push(MessageLine::new(
+            LineKind::Error,
+            format!("{}: {error}", label(*idx)),
+        ));
+    }
+    if report.partial > 0 {
+        lines.push(MessageLine::new(
+            LineKind::Warn,
+            format!(
+                "{} still queued. Push again to retry only the clocks that failed.",
+                count(report.partial, "entry", "entries")
+            ),
+        ));
+    }
+    if lines.is_empty() {
+        lines.push(MessageLine::new(LineKind::Muted, "Nothing to push."));
+    }
+    let (title, tone) = if report.errors.is_empty() {
+        ("Push done", Tone::Normal)
+    } else {
+        ("Push finished with errors", Tone::Danger)
+    };
+    Modal::Message {
+        title: title.into(),
+        tone,
+        lines,
+        scroll: 0,
     }
 }
 
@@ -1554,33 +1729,35 @@ fn with_req_id(cmd: ServiceCommand, req_id: u64) -> ServiceCommand {
     }
 }
 
-fn build_unlink_confirm(
-    code: &str,
-    picked: &IntegrationRef,
-    pending: &PendingStore,
-) -> (String, String) {
-    let title = format!("Unlink {} from {}?", picked.kind.label(), code);
-    let mut body = format!(
-        "Remove [{}] {} from project {code}.",
-        picked.kind.label(),
-        picked.label
-    );
+fn build_unlink_confirm(code: String, picked: IntegrationRef, pending: &PendingStore) -> Confirm {
+    let mut body = vec![MessageLine::new(LineKind::Normal, picked.label.clone())];
     if picked.kind == IntegrationKind::Clock {
         let affected =
             crate::services::projects::pending_affected_by_clock_unlink(pending, &picked.id);
         if !affected.is_empty() {
-            body.push_str(&format!(
-                "\n\nWarning: {} pending entry(ies) reference this clock (#{}).",
-                affected.len(),
-                affected
-                    .iter()
-                    .map(|i| i.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", #")
+            let list: Vec<String> = affected.iter().map(|i| format!("#{i}")).collect();
+            body.push(MessageLine::new(
+                LineKind::Warn,
+                format!(
+                    "{} in the queue for this clock: {}",
+                    count(affected.len(), "entry", "entries"),
+                    list.join(", ")
+                ),
             ));
         }
     }
-    (title, body)
+    Confirm {
+        title: format!("Unlink {} from {code}?", picked.kind.label()),
+        body,
+        tone: Tone::Danger,
+        verb: "unlink",
+        enter_confirms: false,
+        on_confirm: ConfirmAction::RemoveProjectIntegration {
+            code,
+            kind: picked.kind,
+            id: picked.id,
+        },
+    }
 }
 
 fn service_req_id(msg: &ServiceResult) -> u64 {
@@ -1594,6 +1771,11 @@ fn service_req_id(msg: &ServiceResult) -> u64 {
         | ServiceResult::ActiveDateChanged { req_id, .. }
         | ServiceResult::ProjectsFound { req_id, .. }
         | ServiceResult::TasksFound { req_id, .. }
+        | ServiceResult::LastTask { req_id, .. }
         | ServiceResult::Error { req_id, .. } => *req_id,
     }
 }
+
+#[cfg(test)]
+#[path = "app_tests.rs"]
+mod tests;
