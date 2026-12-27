@@ -1,25 +1,25 @@
 use std::time::Instant;
 
-use ratatui::widgets::{ListState, TableState};
+use ratatui::widgets::ListState;
 
 use crate::services::summary::SummaryRow;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
-    Dashboard,
-    Projects,
+    Today,
     Pending,
+    Projects,
     Settings,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 4] = [Tab::Dashboard, Tab::Projects, Tab::Pending, Tab::Settings];
+    pub const ALL: [Tab; 4] = [Tab::Today, Tab::Pending, Tab::Projects, Tab::Settings];
 
     pub fn title(self) -> &'static str {
         match self {
-            Tab::Dashboard => "Dashboard",
-            Tab::Projects => "Projects",
+            Tab::Today => "Today",
             Tab::Pending => "Pending",
+            Tab::Projects => "Projects",
             Tab::Settings => "Settings",
         }
     }
@@ -40,7 +40,7 @@ impl Tab {
 }
 
 #[derive(Debug, Default)]
-pub struct DashboardState {
+pub struct TodayState {
     pub summary_rows: Vec<SummaryRow>,
     pub summary_loading: bool,
     pub last_summary_fetch: Option<Instant>,
@@ -53,19 +53,11 @@ pub struct ProjectsState {
 
 #[derive(Debug, Default)]
 pub struct PendingUiState {
-    pub table_state: TableState,
-}
-
-pub fn clamp_table_state(state: &mut TableState, len: usize) {
-    if len == 0 {
-        state.select(None);
-        return;
-    }
-    match state.selected() {
-        Some(i) if i >= len => state.select(Some(len - 1)),
-        None => state.select(Some(0)),
-        _ => {}
-    }
+    /// The selected entry's pending idx. Kept by idx, not row, so the selection stays
+    /// on the same entry when the list is regrouped after an edit or a push.
+    pub selected: Option<u32>,
+    /// Scroll position of the list (rows include day headers and notes).
+    pub list_state: ListState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

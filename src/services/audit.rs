@@ -127,7 +127,7 @@ pub fn clocks_of(entries: &[&PendingEntry]) -> Vec<String> {
 
 /// Start and end in minutes since the day's midnight, if both are valid. An entry past
 /// midnight ends after 1440.
-fn span(entry: &PendingEntry) -> Option<(u32, u32)> {
+pub fn span(entry: &PendingEntry) -> Option<(u32, u32)> {
     let start = entry.start_time.as_deref()?;
     let s = hhmm_to_minutes(start)?;
     let len = span_minutes(start, entry.end_time.as_deref()?).ok()?;

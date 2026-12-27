@@ -1,26 +1,28 @@
+use chrono::NaiveDate;
 use ratatui::widgets::ListState;
 use tui_input::Input;
 
 use crate::boards::{RemoteProject, RemoteTask};
 use crate::config::models::{BoardConfig, BoardPlatform, ClockPlatform};
+use crate::services::pending::Times;
 use crate::services::projects::{ClockOption, IntegrationKind};
+use crate::tui::theme::Tone;
 use crate::tui::widgets::date_picker::DatePickerState;
-use crate::tui::widgets::time_input::TimeInputState;
 
 #[derive(Debug, Clone)]
 pub enum Modal {
-    Confirm {
+    Confirm(Confirm),
+    /// A result to read (the push report). Any key closes it.
+    Message {
         title: String,
-        body: String,
-        on_confirm: ConfirmAction,
+        tone: Tone,
+        lines: Vec<MessageLine>,
     },
-    EditPending {
-        idx: u32,
-        fields: PendingEditDraft,
-        focus: EditPendingFocus,
-    },
+    Help,
+    EditPending(Box<EditPending>),
     AddProjectCode {
         input: Input,
+        error: Option<String>,
     },
     AddProjectKind {
         code: String,
@@ -57,31 +59,15 @@ pub enum Modal {
     PickProject {
         state: ListState,
     },
-    SearchTaskQuery {
-        project_code: String,
-        board_id: String,
+    TaskPicker(Box<TaskPicker>),
+    StartForm {
+        draft: SessionDraft,
+        start: Input,
+        error: Option<String>,
+    },
+    StopForm {
         input: Input,
-    },
-    SearchTaskResults {
-        project_code: String,
-        board_id: String,
-        results: Vec<RemoteTask>,
-        filtered: Vec<usize>,
-        query: Input,
-        state: ListState,
-        loading: bool,
-        req_id: u64,
-    },
-    TimeStart {
-        draft: SessionDraft,
-        input: TimeInputState,
-    },
-    TimeEnd {
-        draft: SessionDraft,
-        input: TimeInputState,
-    },
-    StopTime {
-        input: TimeInputState,
+        error: Option<String>,
     },
     AuthBoardPlatform {
         state: ListState,
@@ -96,7 +82,73 @@ pub enum Modal {
     },
     DatePicker {
         state: DatePickerState,
+        /// A session is running: changing the date moves it too, so the dialog says so.
+        session_running: bool,
     },
+}
+
+#[derive(Debug, Clone)]
+pub struct Confirm {
+    pub title: String,
+    pub body: Vec<MessageLine>,
+    pub tone: Tone,
+    /// Label for the confirm key, e.g. "push" or "remove".
+    pub verb: &'static str,
+    /// Destructive actions need `y`; Enter alone does nothing, so a habit of pressing
+    /// Enter can't delete anything.
+    pub enter_confirms: bool,
+    pub on_confirm: ConfirmAction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineKind {
+    Normal,
+    Muted,
+    Ok,
+    Warn,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct MessageLine {
+    pub kind: LineKind,
+    pub text: String,
+}
+
+impl MessageLine {
+    pub fn new(kind: LineKind, text: impl Into<String>) -> Self {
+        Self {
+            kind,
+            text: text.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskPicker {
+    pub project_code: String,
+    pub board_id: String,
+    pub results: Vec<RemoteTask>,
+    /// Indexes into `results` that match the filter, in order.
+    pub filtered: Vec<usize>,
+    /// Typed text. Filters `results` as you type; Enter with no match searches the board.
+    pub query: Input,
+    /// The query of the last board search ("" = all my open tasks).
+    pub searched: String,
+    pub state: ListState,
+    pub loading: bool,
+    pub req_id: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct EditPending {
+    pub idx: u32,
+    /// "[ABC-12] Fix login" for the dialog title.
+    pub task_label: String,
+    pub date: NaiveDate,
+    pub current: Times,
+    pub fields: PendingEditDraft,
+    pub focus: EditPendingFocus,
 }
 
 #[derive(Debug, Clone)]
@@ -166,6 +218,16 @@ impl AuthDraft {
             ],
         }
     }
+
+    /// Placeholder text for a field, so the expected shape is visible before typing.
+    pub fn placeholder(&self, field: AuthFieldFocus) -> &'static str {
+        match field {
+            AuthFieldFocus::BaseUrl => "https://your-site.atlassian.net",
+            AuthFieldFocus::TeamId => "ClickUp workspace ID",
+            AuthFieldFocus::Email => "you@example.com",
+            AuthFieldFocus::Secret => "stored in the system keyring",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,7 +244,7 @@ impl AuthFieldFocus {
             AuthFieldFocus::BaseUrl => "Base URL",
             AuthFieldFocus::TeamId => "Team ID",
             AuthFieldFocus::Email => "Email",
-            AuthFieldFocus::Secret => "API Token",
+            AuthFieldFocus::Secret => "API token",
         }
     }
 }
@@ -192,12 +254,10 @@ pub struct SessionDraft {
     pub project_code: String,
     pub board_id: String,
     pub task: RemoteTask,
-    pub start_hhmm: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 pub enum ConfirmAction {
-    Quit,
     RemovePending(u32),
     LogoutBoard(String),
     LogoutClock(String),
@@ -206,56 +266,64 @@ pub enum ConfirmAction {
         kind: IntegrationKind,
         id: String,
     },
-    PushAllPending,
+    /// Push one date, or every date with `None`.
+    PushPending(Option<NaiveDate>),
 }
 
 #[derive(Debug, Clone)]
 pub struct PendingEditDraft {
-    pub hours: Input,
     pub start: Input,
     pub end: Input,
+    pub hours: Input,
     pub description: Input,
     pub error: Option<String>,
-    /// Field values when the modal opened. Only changed fields go into the patch,
+    /// Field values when the dialog opened. Only changed fields go into the patch,
     /// so an untouched hours field doesn't conflict with a new start or end.
-    pub initial_hours: String,
     pub initial_start: String,
     pub initial_end: String,
+    pub initial_hours: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditPendingFocus {
-    Hours,
     Start,
     End,
+    Hours,
     Description,
 }
 
 impl EditPendingFocus {
+    pub const ALL: [EditPendingFocus; 4] = [
+        EditPendingFocus::Start,
+        EditPendingFocus::End,
+        EditPendingFocus::Hours,
+        EditPendingFocus::Description,
+    ];
+
     pub fn next(self) -> Self {
-        match self {
-            EditPendingFocus::Hours => EditPendingFocus::Start,
-            EditPendingFocus::Start => EditPendingFocus::End,
-            EditPendingFocus::End => EditPendingFocus::Description,
-            EditPendingFocus::Description => EditPendingFocus::Hours,
-        }
+        let i = Self::ALL.iter().position(|f| *f == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
     }
 
     pub fn prev(self) -> Self {
-        match self {
-            EditPendingFocus::Hours => EditPendingFocus::Description,
-            EditPendingFocus::Start => EditPendingFocus::Hours,
-            EditPendingFocus::End => EditPendingFocus::Start,
-            EditPendingFocus::Description => EditPendingFocus::End,
-        }
+        let i = Self::ALL.iter().position(|f| *f == self).unwrap_or(0);
+        Self::ALL[(i + Self::ALL.len() - 1) % Self::ALL.len()]
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            EditPendingFocus::Hours => "Hours",
-            EditPendingFocus::Start => "Start (HHMM)",
-            EditPendingFocus::End => "End (HHMM)",
+            EditPendingFocus::Start => "Start",
+            EditPendingFocus::End => "End",
+            EditPendingFocus::Hours => "Duration",
             EditPendingFocus::Description => "Description",
+        }
+    }
+
+    pub fn placeholder(self) -> &'static str {
+        match self {
+            EditPendingFocus::Start | EditPendingFocus::End => "HHMM, e.g. 0930",
+            EditPendingFocus::Hours => "1h 30m, 90m, 1.5 or 1:30",
+            EditPendingFocus::Description => "worklog comment",
         }
     }
 }
