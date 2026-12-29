@@ -52,10 +52,19 @@ impl From<&HistoryRecord> for TimeEntry {
     }
 }
 
+/// A worklog that was just written.
+#[derive(Debug)]
+pub struct Logged {
+    /// The clock's ID for it.
+    pub id: String,
+    /// Something the user should check, although the worklog was written.
+    pub warning: Option<String>,
+}
+
 #[async_trait]
 pub trait Clock: Send + Sync {
-    /// Writes the entry and returns the clock's ID for the new worklog.
-    async fn log_time(&self, entry: &TimeEntry) -> Result<String>;
+    /// Writes the entry.
+    async fn log_time(&self, entry: &TimeEntry) -> Result<Logged>;
     /// ID of a worklog by me that matches the entry (same task, start and length), if any.
     async fn find_existing(&self, entry: &TimeEntry) -> Result<Option<String>>;
     /// Replaces worklog `remote_id` with `entry`'s times and description.
@@ -76,7 +85,10 @@ pub fn build_clock(config: &ClockConfig) -> Result<Box<dyn Clock>> {
             config.email.clone(),
             token,
         ))),
-        ClockPlatform::Clockify => Ok(Box::new(clockify::ClockifyClock::new(token))),
+        ClockPlatform::Clockify => Ok(Box::new(clockify::ClockifyClock::new(
+            token,
+            config.workspace_id.clone(),
+        ))),
     }
 }
 

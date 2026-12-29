@@ -1,6 +1,7 @@
 use colored::Colorize;
 
 use crate::cli::AuthAction;
+use crate::clocks::clockify::ClockifyClock;
 use crate::config::{
     self,
     models::{BoardPlatform, ClockPlatform},
@@ -10,7 +11,8 @@ use crate::services::auth::{
     duplicate_board_exists, duplicate_clock_exists, login_board, login_clock, logout_board,
     logout_clock, BoardDraft, ClockDraft,
 };
-use crate::session::{prompt_confirm, prompt_password, prompt_select, prompt_text};
+use crate::services::projects::pending_affected_by_clock_unlink;
+use crate::session::{fuzzy_select, prompt_confirm, prompt_password, prompt_select, prompt_text};
 
 pub async fn handle(action: AuthAction) -> Result<()> {
     match action {
@@ -80,10 +82,17 @@ async fn login() -> Result<()> {
         let email = prompt_text("Email:", None)?;
         let api_token = prompt_password("API Key / Token:")?;
 
+        let workspace_id = if platform == ClockPlatform::Clockify {
+            pick_workspace(&api_token).await?
+        } else {
+            None
+        };
+
         let draft = ClockDraft {
             platform,
             base_url,
             email,
+            workspace_id,
         };
         if duplicate_clock_exists(&cfg, &draft)
             && !prompt_confirm(
@@ -98,6 +107,22 @@ async fn login() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// The Clockify workspace to log to. Asks only if the account has more than one.
+async fn pick_workspace(api_key: &str) -> Result<Option<String>> {
+    let mut workspaces = ClockifyClock::new(api_key.to_string(), None)
+        .workspaces()
+        .await?;
+    if workspaces.len() > 1 {
+        let picked = fuzzy_select(
+            workspaces,
+            |w| format!("{} ({})", w.name, w.id),
+            "Clockify workspace:",
+        )?;
+        return Ok(Some(picked.id));
+    }
+    Ok(workspaces.pop().map(|w| w.id))
 }
 
 async fn logout() -> Result<()> {
@@ -121,8 +146,8 @@ async fn logout() -> Result<()> {
         } else {
             prompt_select("Select integration to remove:", ids)?
         };
-        logout_board(&mut cfg, &selected)?;
-        println!("{} Logged out from '{}'.", "✓".green(), selected);
+        let unlinked = logout_board(&mut cfg, &selected)?;
+        print_logged_out(&selected, &unlinked);
     } else {
         if cfg.clocks.is_empty() {
             println!("{} No clock integrations configured.", "!".yellow());
@@ -137,9 +162,28 @@ async fn logout() -> Result<()> {
         } else {
             prompt_select("Select integration to remove:", ids)?
         };
-        logout_clock(&mut cfg, &selected)?;
-        println!("{} Logged out from '{}'.", "✓".green(), selected);
+        let affected = pending_affected_by_clock_unlink(&config::load_pending()?, &selected);
+        if !affected.is_empty() {
+            let list: Vec<String> = affected.iter().map(|i| format!("#{i}")).collect();
+            println!(
+                "{} Pending entries still go to '{selected}' and can't be pushed there after logout: {}",
+                "!".yellow(),
+                list.join(", ")
+            );
+            if !prompt_confirm("Log out anyway?")? {
+                return Ok(());
+            }
+        }
+        let unlinked = logout_clock(&mut cfg, &selected)?;
+        print_logged_out(&selected, &unlinked);
     }
 
     Ok(())
+}
+
+fn print_logged_out(id: &str, unlinked: &[String]) {
+    println!("{} Logged out from '{id}'.", "✓".green());
+    if !unlinked.is_empty() {
+        println!("  {} Unlinked from {}", "·".dimmed(), unlinked.join(", "));
+    }
 }

@@ -6,13 +6,12 @@ use crate::services::sessions::{
     build_session, ensure_no_active_session, first_board_for_project, perform_search_tasks,
     resolve_project,
 };
-use crate::session::{fuzzy_select, prompt_optional_time, prompt_select, prompt_text, prompt_time};
+use crate::session::{fuzzy_select, prompt_select, prompt_text, prompt_time};
 
 pub async fn handle(
     project_code: Option<String>,
     search_string: Option<String>,
     start: Option<String>,
-    end: Option<String>,
 ) -> Result<()> {
     ensure_no_active_session()?;
 
@@ -68,11 +67,6 @@ pub async fn handle(
         None => Some(prompt_time("Start time (HHMM or 'now'):", Some("now"))?),
     };
 
-    let end_time = match end {
-        Some(e) => Some(e),
-        None => prompt_optional_time("End time (HHMM or 'now', optional — press Enter to skip):")?,
-    };
-
     let active_date = config::load_active_date()?;
     let task_key = selected.key.clone();
     let task_title = selected.title.clone();
@@ -81,12 +75,17 @@ pub async fn handle(
         board_id,
         selected,
         start_time.clone(),
-        end_time,
         active_date,
     );
     config::save_session(&session)?;
 
     let time_display = start_time.as_deref().unwrap_or("now");
+    if active_date != chrono::Local::now().date_naive() {
+        println!(
+            "{} Logging to {active_date}, not today. `klock set` changes it.",
+            "!".yellow()
+        );
+    }
     println!(
         "{} Started [{}] {} — {}",
         "▶".green(),

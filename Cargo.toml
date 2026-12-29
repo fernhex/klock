@@ -3,6 +3,8 @@ name = "klock"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+# File::lock
+rust-version = "1.89"
 
 [[bin]]
 name = "klock"
@@ -45,5 +47,4 @@ tui = [
 ]
 
 [dev-dependencies]
-tokio-test = "0.4"
 wiremock = "0.6"

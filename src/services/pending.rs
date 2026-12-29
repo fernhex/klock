@@ -1,8 +1,11 @@
 use chrono::NaiveDate;
 
 use crate::boards::RemoteTask;
-use crate::clocks::{build_clock, Clock, TimeEntry};
-use crate::config::models::{AppConfig, HistoryStore, PendingStore};
+use crate::clocks::{build_clock, Clock, Logged, TimeEntry};
+use crate::config::{
+    self,
+    models::{AppConfig, HistoryStore, PendingStore},
+};
 use crate::error::{KlockError, Result};
 use crate::utils::time::{
     format_minutes, hhmm_to_minutes, minutes_to_hhmm, parse_optional_hhmm, span_minutes,
@@ -23,10 +26,14 @@ pub struct PendingPatch {
 pub struct PushReport {
     pub fully: usize,
     pub partial: usize,
+    /// Worklogs added to the history.
+    pub recorded: usize,
     pub errors: Vec<(u32, String)>,
     /// (pending idx, clock id): a matching worklog was already on the clock, so
     /// nothing was posted (a retry after a lost response, for example).
     pub already_there: Vec<(u32, String)>,
+    /// Entries that were posted but need a look, with the reason.
+    pub warnings: Vec<(u32, String)>,
 }
 
 pub fn apply_patch(store: &mut PendingStore, idx: u32, patch: PendingPatch) -> Result<()> {
@@ -195,9 +202,57 @@ pub fn remove(store: &mut PendingStore, idx: u32) -> Result<()> {
     Ok(())
 }
 
+/// `apply_patch` on the saved queue. Returns the queue after the edit.
+pub fn edit_saved(idx: u32, patch: PendingPatch) -> Result<PendingStore> {
+    let _push = config::lock_push()?;
+    config::update_pending(|store| {
+        apply_patch(store, idx, patch)?;
+        Ok(store.clone())
+    })
+}
+
+/// `remove` on the saved queue. Returns the queue without the entry.
+pub fn remove_saved(idx: u32) -> Result<PendingStore> {
+    let _push = config::lock_push()?;
+    config::update_pending(|store| {
+        remove(store, idx)?;
+        Ok(store.clone())
+    })
+}
+
+/// Pushes the saved queue, then saves the history and the queue. Entries that `stop`
+/// queues while the push runs are kept. Returns the report and the queue after the push.
+pub async fn push_saved(
+    cfg: &AppConfig,
+    date: Option<NaiveDate>,
+) -> Result<(PushReport, PendingStore)> {
+    let _push = config::lock_push()?;
+    let mut store = config::load_pending()?;
+    let mut history = config::load_history()?;
+    let taken: Vec<u32> = store.entries.iter().map(|e| e.idx).collect();
+    let report = push_all(cfg, &mut store, &mut history, date).await;
+    // History first: if saving the queue fails, the worklog IDs are still kept.
+    config::save_history(&history)?;
+    let store = config::update_pending(|saved| {
+        merge_after_push(saved, &taken, store);
+        Ok(saved.clone())
+    })?;
+    Ok((report, store))
+}
+
+/// Replaces the entries the push took (`taken`) with what is left of them (`pushed`).
+/// Entries added to `saved` since then stay, after them.
+fn merge_after_push(saved: &mut PendingStore, taken: &[u32], pushed: PendingStore) {
+    let added = std::mem::take(&mut saved.entries)
+        .into_iter()
+        .filter(|e| !taken.contains(&e.idx));
+    saved.entries = pushed.entries.into_iter().chain(added).collect();
+    saved.next_idx = saved.next_idx.max(pushed.next_idx);
+}
+
 /// Pushes pending entries to their clocks and records each worklog in `history`.
 /// With `date`, only entries on that date; the rest stay in the store unchanged.
-pub async fn push_all(
+async fn push_all(
     cfg: &AppConfig,
     store: &mut PendingStore,
     history: &mut HistoryStore,
@@ -256,9 +311,11 @@ where
                 }
             };
             match push_one(clock.as_ref(), &time_entry).await {
-                Ok((remote_id, existed)) => {
+                Ok((Logged { id, warning }, existed)) => {
                     entry.pushed_clock_ids.push(clock_id.clone());
-                    history.record(&entry, clock_id, remote_id);
+                    history.record(&entry, clock_id, id);
+                    report.warnings.extend(warning.map(|w| (entry.idx, w)));
+                    report.recorded += 1;
                     if existed {
                         report.already_there.push((entry.idx, clock_id.clone()));
                     }
@@ -283,11 +340,11 @@ where
 }
 
 /// Posts one entry to one clock, unless a matching worklog is already there.
-/// Returns the worklog's ID and whether it already existed. If the check itself
+/// Returns the worklog and whether it already existed. If the check itself
 /// fails, nothing is posted: a retry is safer than a duplicate.
-async fn push_one(clock: &dyn Clock, entry: &TimeEntry) -> Result<(String, bool)> {
+async fn push_one(clock: &dyn Clock, entry: &TimeEntry) -> Result<(Logged, bool)> {
     if let Some(id) = clock.find_existing(entry).await? {
-        return Ok((id, true));
+        return Ok((Logged { id, warning: None }, true));
     }
     Ok((clock.log_time(entry).await?, false))
 }
@@ -700,6 +757,24 @@ mod tests {
         assert!(store.entries.is_empty());
     }
 
+    #[test]
+    fn entries_queued_during_a_push_survive_it() {
+        // The push took #1 and #2, and finished #1. `stop` queued #3 meanwhile.
+        let mut saved = PendingStore {
+            next_idx: 4,
+            entries: vec![on(1, 8, &[]), on(2, 8, &[]), on(3, 8, &[])],
+        };
+        let pushed = PendingStore {
+            next_idx: 3,
+            entries: vec![on(2, 8, &["jira"])],
+        };
+        merge_after_push(&mut saved, &[1, 2], pushed);
+        let left: Vec<u32> = saved.entries.iter().map(|e| e.idx).collect();
+        assert_eq!(left, vec![2, 3]);
+        assert_eq!(saved.entries[0].pushed_clock_ids, vec!["jira".to_string()]);
+        assert_eq!(saved.next_idx, 4);
+    }
+
     /// What a fake clock does, and what it saw. Shared by every clock `make_clock` builds.
     #[derive(Default)]
     struct FakeState {
@@ -720,13 +795,16 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Clock for FakeClock {
-        async fn log_time(&self, entry: &TimeEntry) -> Result<String> {
+        async fn log_time(&self, entry: &TimeEntry) -> Result<Logged> {
             let mut st = self.state.lock().unwrap();
             if st.log_fails.contains(&self.id) {
                 return Err(KlockError::PlatformError("post failed".into()));
             }
             st.posted.push((self.id.clone(), entry.task_id.clone()));
-            Ok(format!("{}-new-{}", self.id, st.posted.len()))
+            Ok(Logged {
+                id: format!("{}-new-{}", self.id, st.posted.len()),
+                warning: (self.id == "clockify").then(|| "no project".to_string()),
+            })
         }
         async fn find_existing(&self, _entry: &TimeEntry) -> Result<Option<String>> {
             let st = self.state.lock().unwrap();
@@ -782,6 +860,8 @@ mod tests {
         assert!(report.errors.is_empty() && report.already_there.is_empty());
         assert!(store.entries.is_empty());
         assert_eq!(state.lock().unwrap().posted.len(), 2);
+        assert_eq!(report.recorded, 2);
+        assert_eq!(report.warnings, vec![(1, "no project".to_string())]);
 
         let recs: Vec<(&str, &str)> = history
             .records

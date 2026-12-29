@@ -3,15 +3,24 @@ use chrono::{DateTime, Local, NaiveDate, TimeZone, Utc};
 use reqwest::{Client, Method, RequestBuilder, Response};
 use serde::{Deserialize, Serialize};
 
-use super::{entry_seconds, entry_start, Clock, TimeEntry};
+use super::{entry_seconds, entry_start, Clock, Logged, TimeEntry};
 use crate::error::{KlockError, Result};
+use crate::utils::http;
 
 const DEFAULT_API: &str = "https://api.clockify.me/api/v1";
 
 pub struct ClockifyClock {
     base_url: String,
     api_key: String,
+    workspace_id: Option<String>,
     client: Client,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Workspace {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
 }
 
 #[derive(Serialize)]
@@ -46,16 +55,17 @@ struct TimeInterval {
 }
 
 impl ClockifyClock {
-    pub fn new(api_key: String) -> Self {
-        Self::with_base_url(DEFAULT_API.to_string(), api_key)
+    pub fn new(api_key: String, workspace_id: Option<String>) -> Self {
+        Self::with_base_url(DEFAULT_API.to_string(), api_key, workspace_id)
     }
 
     /// `base_url` has no trailing slash, e.g. `https://api.clockify.me/api/v1`.
-    pub fn with_base_url(base_url: String, api_key: String) -> Self {
+    pub fn with_base_url(base_url: String, api_key: String, workspace_id: Option<String>) -> Self {
         Self {
             base_url,
             api_key,
-            client: Client::new(),
+            workspace_id,
+            client: http::client(),
         }
     }
 
@@ -86,21 +96,35 @@ impl ClockifyClock {
             .map_err(|e| KlockError::NetworkError(e.to_string()))
     }
 
-    async fn get_workspace_id(&self) -> Result<String> {
-        #[derive(Deserialize)]
-        struct Workspace {
-            id: String,
-        }
+    pub async fn workspaces(&self) -> Result<Vec<Workspace>> {
         let resp = self
             .send(
                 self.request(Method::GET, &format!("{}/workspaces", self.base_url)),
                 "workspaces",
             )
             .await?;
-        let workspaces: Vec<Workspace> = Self::json(resp).await?;
+        Self::json(resp).await
+    }
+
+    /// The configured workspace, or the account's only one. With several and none
+    /// configured this is an error: guessing would log time in the wrong place.
+    async fn get_workspace_id(&self) -> Result<String> {
+        if let Some(id) = &self.workspace_id {
+            return Ok(id.clone());
+        }
+        let mut workspaces = self.workspaces().await?;
+        if workspaces.len() > 1 {
+            let list: Vec<String> = workspaces
+                .iter()
+                .map(|w| format!("{} = {}", w.name, w.id))
+                .collect();
+            return Err(KlockError::ConfigError(format!(
+                "This Clockify account has several workspaces ({}). Set `workspace_id = \"<id>\"` on the clock in ~/.klock/config.toml.",
+                list.join(", ")
+            )));
+        }
         workspaces
-            .into_iter()
-            .next()
+            .pop()
             .map(|w| w.id)
             .ok_or_else(|| KlockError::PlatformError("No Clockify workspaces found".to_string()))
     }
@@ -188,7 +212,7 @@ impl ClockifyClock {
 
 #[async_trait]
 impl Clock for ClockifyClock {
-    async fn log_time(&self, entry: &TimeEntry) -> Result<String> {
+    async fn log_time(&self, entry: &TimeEntry) -> Result<Logged> {
         let workspace_id = self.get_workspace_id().await?;
         let body = self.body(&workspace_id, entry).await?;
         let req = self
@@ -203,7 +227,16 @@ impl Clock for ClockifyClock {
                 "Clockify created the entry but its ID could not be read ({e}). Check Clockify before pushing again."
             ))
         })?;
-        Ok(created.id)
+        let warning = match entry.project_name.as_deref() {
+            Some(name) if !name.is_empty() && body.project_id.is_none() => Some(format!(
+                "logged in Clockify without a project: no project there is named '{name}'"
+            )),
+            _ => None,
+        };
+        Ok(Logged {
+            id: created.id,
+            warning,
+        })
     }
 
     async fn find_existing(&self, entry: &TimeEntry) -> Result<Option<String>> {
@@ -486,7 +519,7 @@ mod http_tests {
     }
 
     fn clock(server: &MockServer) -> ClockifyClock {
-        ClockifyClock::with_base_url(server.uri(), "key".into())
+        ClockifyClock::with_base_url(server.uri(), "key".into(), None)
     }
 
     async fn mock_user(server: &MockServer) {
@@ -521,8 +554,9 @@ mod http_tests {
             .mount(&server)
             .await;
 
-        let id = clock(&server).log_time(&entry(None)).await.unwrap();
-        assert_eq!(id, "e1");
+        let logged = clock(&server).log_time(&entry(None)).await.unwrap();
+        assert_eq!(logged.id, "e1");
+        assert!(logged.warning.is_none());
     }
 
     #[tokio::test]
@@ -553,6 +587,59 @@ mod http_tests {
 
         clock(&server)
             .log_time(&entry(Some("Project")))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn log_time_warns_when_no_project_has_the_name() {
+        let server = server_with_workspace().await;
+        Mock::given(method("GET"))
+            .and(path("/workspaces/ws1/projects"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(ENTRIES))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "id": "e1" })))
+            .mount(&server)
+            .await;
+
+        let logged = clock(&server)
+            .log_time(&entry(Some("Project")))
+            .await
+            .unwrap();
+        assert_eq!(logged.id, "e1");
+        assert!(logged.warning.unwrap().contains("'Project'"));
+    }
+
+    #[tokio::test]
+    async fn several_workspaces_need_one_configured() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/workspaces"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                { "id": "ws1", "name": "Personal" },
+                { "id": "ws2", "name": "Work" }
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/workspaces/ws2/time-entries/e1"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = clock(&server)
+            .delete_time("e1", &entry(None))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Work = ws2"), "{err}");
+
+        ClockifyClock::with_base_url(server.uri(), "key".into(), Some("ws2".into()))
+            .delete_time("e1", &entry(None))
             .await
             .unwrap();
     }

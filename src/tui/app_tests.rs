@@ -58,8 +58,10 @@ fn config(projects: &[&str]) -> AppConfig {
             platform: ClockPlatform::Jira,
             base_url: "https://example.invalid".into(),
             email: "me@example.invalid".into(),
+            workspace_id: None,
         }],
         projects: projects.iter().map(|c| project(c)).collect(),
+        ..Default::default()
     }
 }
 
@@ -72,7 +74,6 @@ fn session() -> Session {
         board_id: "board".into(),
         started_at: Local::now() - Duration::minutes(5),
         start_time_override: None,
-        end_time_override: None,
         active_date: today(),
     }
 }
@@ -694,6 +695,7 @@ fn push_report_lists_every_error_under_an_open_dialog() {
             (3, "'clockify' failed: 500".into()),
         ],
         already_there: vec![(1, "jira-work".into())],
+        ..Default::default()
     };
     app.on_event(Event::Service(ServiceResult::PushReportReady {
         req_id,
@@ -758,4 +760,26 @@ fn partly_pushed_entry_says_what_to_do_instead_of_editing() {
         .message
         .contains("finish the push"));
     assert_shows(&mut app, &["1/2"]);
+}
+
+#[test]
+fn midnight_moves_today_on_but_not_a_picked_day_or_a_session() {
+    let tomorrow = today() + Duration::days(1);
+    let sent = |app: &mut App, rx: &mut Rx| {
+        while rx.try_recv().is_ok() {}
+        app.calendar_day = today();
+        app.follow_calendar(tomorrow);
+        matches!(rx.try_recv(), Ok(ServiceCommand::SetActiveDate { date, .. }) if date == tomorrow)
+    };
+
+    let (mut a, mut rx) = app();
+    assert!(sent(&mut a, &mut rx));
+
+    let (mut a, mut rx) = app();
+    a.active_date = today() - Duration::days(3);
+    assert!(!sent(&mut a, &mut rx));
+
+    let (mut a, mut rx) = app();
+    a.session = Some(session());
+    assert!(!sent(&mut a, &mut rx));
 }

@@ -24,7 +24,11 @@ fn show_active_session() -> Result<()> {
             println!(
                 "{} Active session: [{}] {}",
                 "▶".green(),
-                session.task_id.bold(),
+                session
+                    .task_key
+                    .as_deref()
+                    .unwrap_or(&session.task_id)
+                    .bold(),
                 session.task_title
             );
             println!(

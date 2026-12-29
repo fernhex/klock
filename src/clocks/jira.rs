@@ -4,8 +4,9 @@ use chrono::{DateTime, FixedOffset, NaiveDate};
 use reqwest::{Client, Method};
 use serde::{Deserialize, Serialize};
 
-use super::{entry_seconds, entry_start, Clock, TimeEntry};
+use super::{entry_seconds, entry_start, Clock, Logged, TimeEntry};
 use crate::error::{KlockError, Result};
+use crate::utils::http;
 
 pub struct JiraClock {
     base_url: String,
@@ -20,7 +21,7 @@ impl JiraClock {
         Self {
             base_url,
             auth_header,
-            client: Client::new(),
+            client: http::client(),
         }
     }
 }
@@ -189,7 +190,7 @@ impl JiraClock {
 
 #[async_trait]
 impl Clock for JiraClock {
-    async fn log_time(&self, entry: &TimeEntry) -> Result<String> {
+    async fn log_time(&self, entry: &TimeEntry) -> Result<Logged> {
         let body = worklog_body(entry)?;
         let path = format!("/rest/api/3/issue/{}/worklog", entry.task_id);
         let text = self.write(Method::POST, &path, Some(&body)).await?;
@@ -198,7 +199,10 @@ impl Clock for JiraClock {
                 "Jira created the worklog but its ID could not be read ({e}). Check the issue before pushing again."
             ))
         })?;
-        Ok(created.id)
+        Ok(Logged {
+            id: created.id,
+            warning: None,
+        })
     }
 
     async fn find_existing(&self, entry: &TimeEntry) -> Result<Option<String>> {
@@ -540,7 +544,7 @@ mod http_tests {
             .mount(&server)
             .await;
 
-        let id = clock(&server).await.log_time(&entry()).await.unwrap();
+        let id = clock(&server).await.log_time(&entry()).await.unwrap().id;
         assert_eq!(id, "777");
     }
 

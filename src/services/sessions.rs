@@ -62,7 +62,6 @@ pub fn build_session(
     board_id: String,
     task: RemoteTask,
     start: Option<String>,
-    end: Option<String>,
     active_date: NaiveDate,
 ) -> Session {
     Session {
@@ -73,7 +72,6 @@ pub fn build_session(
         board_id,
         started_at: Local::now(),
         start_time_override: start,
-        end_time_override: end,
         active_date,
     }
 }
@@ -151,7 +149,6 @@ mod tests {
             board_id: "board".into(),
             started_at: Local.with_ymd_and_hms(2026, 12, 8, 9, 15, 0).unwrap(),
             start_time_override: start_override.map(String::from),
-            end_time_override: None,
             active_date: NaiveDate::from_ymd_opt(2026, 12, 8).unwrap(),
         }
     }

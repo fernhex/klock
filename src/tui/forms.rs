@@ -46,7 +46,6 @@ mod tests {
             board_id: "b".into(),
             started_at: created,
             start_time_override: Some(start.into()),
-            end_time_override: None,
             active_date: created.date_naive(),
         }
     }

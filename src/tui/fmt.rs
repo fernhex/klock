@@ -218,7 +218,6 @@ mod tests {
             board_id: "b".into(),
             started_at: created,
             start_time_override: start.map(String::from),
-            end_time_override: None,
             active_date: created.date_naive(),
         }
     }

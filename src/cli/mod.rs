@@ -43,9 +43,6 @@ pub enum Commands {
         /// Override start time (HHMM or 'now')
         #[arg(long, value_parser = hhmm_arg)]
         start: Option<String>,
-        /// Override end time (HHMM or 'now')
-        #[arg(long, value_parser = hhmm_arg)]
-        end: Option<String>,
     },
     /// End the current session and log time
     Stop {

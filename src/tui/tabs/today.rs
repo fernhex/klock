@@ -13,7 +13,7 @@ use super::common::{
 use crate::services::audit::{audit, clocks_of, entry_minutes, entry_minutes_of, unpushed_minutes};
 use crate::tui::app::App;
 use crate::tui::fmt::{
-    colon_time, count, day_label, fit, hms, relative_day, session_start, short_minutes, truncate,
+    count, day_label, fit, hms, relative_day, session_start, short_minutes, truncate,
 };
 use crate::tui::theme;
 use crate::tui::widgets::timeline;
@@ -48,7 +48,7 @@ fn draw_session(frame: &mut Frame, app: &App, area: Rect) {
         ],
         Some(s) => {
             let start = session_start(s);
-            let mut meta = vec![
+            let meta = vec![
                 Span::raw("   "),
                 Span::styled(hms(Local::now() - start), theme::live()),
                 Span::styled(
@@ -61,12 +61,6 @@ fn draw_session(frame: &mut Frame, app: &App, area: Rect) {
                     theme::muted(),
                 ),
             ];
-            if let Some(end) = s.end_time_override.as_deref().filter(|e| !e.is_empty()) {
-                meta.push(Span::styled(
-                    format!(" · planned end {}", colon_time(end)),
-                    theme::muted(),
-                ));
-            }
             vec![
                 Line::from(vec![
                     Span::styled(" ● ", theme::live()),

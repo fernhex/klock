@@ -75,14 +75,8 @@ pub fn derive_jira_clock_from_board(cfg: &mut AppConfig, board_id: &str) -> Resu
         return Ok(existing.id.clone());
     }
 
-    let jira_clock_count = cfg
-        .clocks
-        .iter()
-        .filter(|c| c.platform == ClockPlatform::Jira)
-        .count();
-    let new_id = format!("jira-worklog-{}", jira_clock_count + 1);
-
     let secret = config::get_credential(&format!("klock-{}", board.id), &board.email)?;
+    let new_id = cfg.new_integration_id("jira-worklog");
     config::store_credential(&format!("klock-{new_id}"), &board.email, &secret)?;
 
     cfg.clocks.push(ClockConfig {
@@ -90,6 +84,7 @@ pub fn derive_jira_clock_from_board(cfg: &mut AppConfig, board_id: &str) -> Resu
         platform: ClockPlatform::Jira,
         base_url: board.base_url.clone(),
         email: board.email.clone(),
+        workspace_id: None,
     });
 
     Ok(new_id)
@@ -202,6 +197,7 @@ mod double_clock_tests {
             platform,
             base_url: String::new(),
             email: String::new(),
+            workspace_id: None,
         };
         AppConfig {
             boards: vec![],
@@ -217,6 +213,7 @@ mod double_clock_tests {
                 platform_project_id: String::new(),
                 platform_project_name: String::new(),
             }],
+            ..Default::default()
         }
     }
 

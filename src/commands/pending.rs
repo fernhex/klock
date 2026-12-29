@@ -10,7 +10,7 @@ use crate::config;
 use crate::config::models::AppConfig;
 use crate::error::{KlockError, Result};
 use crate::services::audit::{audit, clocks_of, entry_minutes, unpushed_minutes};
-use crate::services::pending::{apply_patch, push_all, remove as remove_entry, PendingPatch};
+use crate::services::pending::{apply_patch, edit_saved, push_saved, remove_saved, PendingPatch};
 use crate::services::sessions::{perform_search_tasks, resolve_project};
 use crate::session::{fuzzy_select, prompt_confirm, prompt_text};
 use crate::utils::time::{format_minutes, format_span};
@@ -150,7 +150,7 @@ async fn edit(
     description: Option<String>,
     task_query: Option<String>,
 ) -> Result<()> {
-    let mut store = config::load_pending()?;
+    let store = config::load_pending()?;
     let mut patch = PendingPatch {
         hours,
         start,
@@ -195,8 +195,7 @@ async fn edit(
         )?);
     }
 
-    apply_patch(&mut store, idx, patch)?;
-    config::save_pending(&store)?;
+    let store = edit_saved(idx, patch)?;
     println!("{} Updated pending #{}", "✓".green(), idx);
     if let (Some(old), Some(e)) = (old_key, store.entries.iter().find(|e| e.idx == idx)) {
         println!(
@@ -210,15 +209,13 @@ async fn edit(
 }
 
 fn remove(idx: u32) -> Result<()> {
-    let mut store = config::load_pending()?;
-    remove_entry(&mut store, idx)?;
-    config::save_pending(&store)?;
+    remove_saved(idx)?;
     println!("{} Removed pending #{}", "✓".green(), idx);
     Ok(())
 }
 
 async fn push(skip_confirm: bool, date: Option<NaiveDate>) -> Result<()> {
-    let mut store = config::load_pending()?;
+    let store = config::load_pending()?;
     let count = store
         .entries
         .iter()
@@ -253,13 +250,8 @@ async fn push(skip_confirm: bool, date: Option<NaiveDate>) -> Result<()> {
         return Ok(());
     }
 
-    let mut history = config::load_history()?;
-    let recorded_before = history.records.len();
-    let report = push_all(&cfg, &mut store, &mut history, date).await;
-    let recorded = history.records.len() - recorded_before;
-    // History first: if saving the queue fails, the worklog IDs are still kept.
-    config::save_history(&history)?;
-    config::save_pending(&store)?;
+    let (report, _) = push_saved(&cfg, date).await?;
+    let recorded = report.recorded;
 
     for (idx, clock_id) in &report.already_there {
         println!(
@@ -268,6 +260,10 @@ async fn push(skip_confirm: bool, date: Option<NaiveDate>) -> Result<()> {
             idx,
             clock_id
         );
+    }
+
+    for (idx, msg) in &report.warnings {
+        println!("{} #{} {}", "!".yellow(), idx, msg);
     }
 
     for (idx, msg) in &report.errors {

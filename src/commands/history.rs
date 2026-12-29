@@ -106,6 +106,7 @@ fn clock_for(record: &HistoryRecord) -> Result<Box<dyn Clock>> {
 }
 
 async fn edit(id: u32, patch: HistoryPatch) -> Result<()> {
+    let _push = config::lock_push()?;
     let mut store = config::load_history()?;
     let record = svc::find(&store, id)?;
     // Check the edit before building the clock, so a bad edit fails without a credential read.
@@ -123,7 +124,7 @@ async fn edit(id: u32, patch: HistoryPatch) -> Result<()> {
 }
 
 async fn delete(id: u32, yes: bool, local: bool) -> Result<()> {
-    let mut store = config::load_history()?;
+    let store = config::load_history()?;
     let record = svc::find(&store, id)?.clone();
     println!("  {}", line(&record));
     let question = if local {
@@ -143,6 +144,9 @@ async fn delete(id: u32, yes: bool, local: bool) -> Result<()> {
     } else {
         Some(clock_for(&record)?)
     };
+    // Reload under the lock: a push may have added records during the question.
+    let _push = config::lock_push()?;
+    let mut store = config::load_history()?;
     svc::delete(clock.as_deref(), &mut store, id).await?;
     config::save_history(&store)?;
     if local {

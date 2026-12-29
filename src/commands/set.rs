@@ -18,6 +18,9 @@ pub async fn handle(date: Option<String>) -> Result<()> {
         "✓".green(),
         active_date.format("%Y-%m-%d").to_string().bold()
     );
+    if active_date != chrono::Local::now().date_naive() {
+        println!("  {} Goes back to today tomorrow.", "·".dimmed());
+    }
 
     Ok(())
 }

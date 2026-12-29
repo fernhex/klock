@@ -220,15 +220,6 @@ fn last_task(pending: &PendingStore, history: &HistoryStore) -> Option<(String, 
 }
 
 async fn push_pending(req_id: u64, date: Option<NaiveDate>) -> ServiceResult {
-    let mut store = match config::load_pending() {
-        Ok(s) => s,
-        Err(e) => {
-            return ServiceResult::Error {
-                req_id,
-                message: format!("load pending: {e}"),
-            }
-        }
-    };
     let cfg = match config::load_config() {
         Ok(c) => c,
         Err(e) => {
@@ -238,32 +229,16 @@ async fn push_pending(req_id: u64, date: Option<NaiveDate>) -> ServiceResult {
             }
         }
     };
-    let mut history = match config::load_history() {
-        Ok(h) => h,
-        Err(e) => {
-            return ServiceResult::Error {
-                req_id,
-                message: format!("load history: {e}"),
-            }
-        }
-    };
-    let report = svc::pending::push_all(&cfg, &mut store, &mut history, date).await;
-    if let Err(e) = config::save_history(&history) {
-        return ServiceResult::Error {
+    match svc::pending::push_saved(&cfg, date).await {
+        Ok((report, store)) => ServiceResult::PushReportReady {
             req_id,
-            message: format!("save history: {e}"),
-        };
-    }
-    if let Err(e) = config::save_pending(&store) {
-        return ServiceResult::Error {
+            report,
+            store,
+        },
+        Err(e) => ServiceResult::Error {
             req_id,
-            message: format!("save pending: {e}"),
-        };
-    }
-    ServiceResult::PushReportReady {
-        req_id,
-        report,
-        store,
+            message: e.to_string(),
+        },
     }
 }
 
@@ -272,53 +247,21 @@ fn edit_pending(
     idx: u32,
     patch: crate::services::pending::PendingPatch,
 ) -> ServiceResult {
-    let mut store = match config::load_pending() {
-        Ok(s) => s,
-        Err(e) => {
-            return ServiceResult::Error {
-                req_id,
-                message: format!("load pending: {e}"),
-            }
-        }
-    };
-    if let Err(e) = svc::pending::apply_patch(&mut store, idx, patch) {
-        return ServiceResult::Error {
-            req_id,
-            message: e.to_string(),
-        };
-    }
-    if let Err(e) = config::save_pending(&store) {
-        return ServiceResult::Error {
-            req_id,
-            message: format!("save pending: {e}"),
-        };
-    }
-    ServiceResult::PendingChanged { req_id, store }
+    queue_changed(req_id, svc::pending::edit_saved(idx, patch))
 }
 
 fn remove_pending(req_id: u64, idx: u32) -> ServiceResult {
-    let mut store = match config::load_pending() {
-        Ok(s) => s,
-        Err(e) => {
-            return ServiceResult::Error {
-                req_id,
-                message: format!("load pending: {e}"),
-            }
-        }
-    };
-    if let Err(e) = svc::pending::remove(&mut store, idx) {
-        return ServiceResult::Error {
+    queue_changed(req_id, svc::pending::remove_saved(idx))
+}
+
+fn queue_changed(req_id: u64, result: crate::error::Result<PendingStore>) -> ServiceResult {
+    match result {
+        Ok(store) => ServiceResult::PendingChanged { req_id, store },
+        Err(e) => ServiceResult::Error {
             req_id,
             message: e.to_string(),
-        };
+        },
     }
-    if let Err(e) = config::save_pending(&store) {
-        return ServiceResult::Error {
-            req_id,
-            message: format!("save pending: {e}"),
-        };
-    }
-    ServiceResult::PendingChanged { req_id, store }
 }
 
 async fn search_projects(req_id: u64, board_id: String, query: String) -> ServiceResult {

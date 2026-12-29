@@ -31,6 +31,9 @@ pub struct ClockConfig {
     pub platform: ClockPlatform,
     pub base_url: String,
     pub email: String,
+    /// Clockify only. Needed when the account has more than one workspace.
+    #[serde(default)]
+    pub workspace_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,6 +47,10 @@ pub struct ProjectConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AppConfig {
+    /// Number for the next integration ID. Only goes up, so an ID is never reused:
+    /// queued entries and history records keep pointing at the integration they meant.
+    #[serde(default)]
+    pub next_integration: u32,
     #[serde(default)]
     pub boards: Vec<BoardConfig>,
     #[serde(default)]
@@ -62,7 +69,6 @@ pub struct Session {
     pub board_id: String,
     pub started_at: DateTime<Local>,
     pub start_time_override: Option<String>,
-    pub end_time_override: Option<String>,
     pub active_date: NaiveDate,
 }
 
@@ -124,6 +130,37 @@ pub struct HistoryStore {
     pub next_id: u32,
     #[serde(default)]
     pub records: Vec<HistoryRecord>,
+}
+
+impl AppConfig {
+    /// A new integration ID, `<prefix>-<n>`. Boards and clocks share the numbers because
+    /// they share the keyring service name `klock-<id>`.
+    pub fn new_integration_id(&mut self, prefix: &str) -> String {
+        self.reserve_integration_ids();
+        let id = format!("{prefix}-{}", self.next_integration);
+        self.next_integration += 1;
+        id
+    }
+
+    /// Moves `next_integration` past every ID in the config. Configs written before the
+    /// counter existed start at 0. Call it before removing an integration.
+    pub fn reserve_integration_ids(&mut self) {
+        let ids = self
+            .boards
+            .iter()
+            .map(|b| &b.id)
+            .chain(self.clocks.iter().map(|c| &c.id))
+            .chain(
+                self.projects
+                    .iter()
+                    .flat_map(|p| p.board_ids.iter().chain(&p.clock_ids)),
+            );
+        let highest = ids
+            .filter_map(|id| id.rsplit('-').next()?.parse::<u32>().ok())
+            .max()
+            .unwrap_or(0);
+        self.next_integration = self.next_integration.max(highest.saturating_add(1));
+    }
 }
 
 impl HistoryStore {

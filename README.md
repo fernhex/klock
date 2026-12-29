@@ -51,7 +51,7 @@ klock history          # 6. See what was pushed; fix it with `history edit/delet
 | `klock pending [list \| edit \| remove \| push]` | Audit and flush the queue (`--date YYYY-MM-DD` on `list` and `push`) |
 | `klock history [list \| edit \| delete]` | List pushed worklogs, or change or delete one on its clock |
 | `klock log [--summary]` | Show the active session, or your logged time per clock |
-| `klock set [YYYY-MM-DD]` | Set the active logging date |
+| `klock set [YYYY-MM-DD]` | Log to another date for the rest of today |
 
 ## How it works
 
@@ -66,6 +66,10 @@ klock history          # 6. See what was pushed; fix it with `history edit/delet
 - Every pushed worklog is saved with the clock's worklog ID. `klock history edit <id>` changes it on the clock (same start/end/hours rules as `pending edit`), and `klock history delete <id>` deletes it there. `history delete <id> --local` only forgets klock's record.
 - `klock add` warns when a project logs to both a Jira clock and a Clockify clock: if Clockify syncs from Jira, each entry would reach Clockify twice.
 - Clockify entries are written with a `[ISSUE-KEY] title` description and a `projectId` resolved by matching the Clockify project name to the Jira project — mirroring how the Clockify Jira marketplace app displays linked entries. Times are converted from your local time zone to UTC, and the end is the start plus the entry's length.
+- If your Clockify account has more than one workspace, `klock auth login` asks which one to use and saves it as `workspace_id` in `config.toml`. The TUI login doesn't ask; set it there by hand.
+- The date from `klock set` lasts until midnight, then klock logs to the current day again. `klock start` says so when it isn't logging to today.
+- Only one push, or edit of a queued or pushed entry, runs at a time. `klock stop` still works during a push.
+- `klock auth logout` also unlinks the board or clock from every project.
 - When you add a Jira worklog clock to a project that already has a Jira board, klock reuses the board's API token. No second authentication.
 
 ## Storage
@@ -74,9 +78,10 @@ klock history          # 6. See what was pushed; fix it with `history edit/delet
 |:--|:--|
 | `~/.klock/config.toml` | Integrations and project links |
 | `~/.klock/session.toml` | Active session |
-| `~/.klock/state.toml` | Active logging date |
+| `~/.klock/state.toml` | Active logging date, and the day it was set |
 | `~/.klock/pending.toml` | Queued entries |
 | `~/.klock/history.toml` | Pushed worklogs and their clock IDs |
+| `~/.klock/*.lock` | Empty lock files, so two klock processes don't overwrite each other |
 | OS keyring | API tokens, service `klock-<integration-id>` |
 
 ## License

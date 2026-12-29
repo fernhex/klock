@@ -31,7 +31,8 @@ pub async fn handle(at: Option<String>) -> Result<()> {
     for clock_id in &project.clock_ids {
         if !cfg.clocks.iter().any(|c| &c.id == clock_id) {
             return Err(KlockError::ConfigError(format!(
-                "Clock '{clock_id}' not found in config"
+                "Clock '{clock_id}' is linked to {0} but no longer in the config. Unlink it with `klock remove {0}`, then stop again.",
+                project.code
             )));
         }
     }

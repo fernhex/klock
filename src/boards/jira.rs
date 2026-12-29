@@ -5,6 +5,7 @@ use serde::Deserialize;
 
 use super::{Board, RemoteProject, RemoteTask};
 use crate::error::{KlockError, Result};
+use crate::utils::http;
 
 pub struct JiraBoard {
     base_url: String,
@@ -19,7 +20,7 @@ impl JiraBoard {
         Self {
             base_url,
             auth_header,
-            client: Client::new(),
+            client: http::client(),
         }
     }
 }
@@ -62,13 +63,11 @@ struct JiraStatus {
 #[async_trait]
 impl Board for JiraBoard {
     async fn search_projects(&self, query: &str) -> Result<Vec<RemoteProject>> {
-        let url = format!(
-            "{}/rest/api/3/project/search?query={}",
-            self.base_url, query
-        );
+        let url = format!("{}/rest/api/3/project/search", self.base_url);
         let resp = self
             .client
             .get(&url)
+            .query(&[("query", query)])
             .header("Authorization", &self.auth_header)
             .header("Accept", "application/json")
             .send()
@@ -257,5 +256,28 @@ mod tests {
     fn quote_in_query_cannot_end_the_string_early() {
         assert!(task_search_jql("10001", r#"x" OR project = OTHER"#)
             .ends_with(r#"AND text ~ "x or project other""#));
+    }
+
+    #[tokio::test]
+    async fn project_search_encodes_the_query() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/search"))
+            .and(query_param("query", "R&D #1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "values": [{ "id": "10000", "name": "R&D #1", "key": "RD" }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let found = JiraBoard::new(server.uri(), "me@example.invalid".into(), "t".into())
+            .search_projects("R&D #1")
+            .await
+            .unwrap();
+        assert_eq!(found[0].key, "RD");
     }
 }

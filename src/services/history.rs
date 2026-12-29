@@ -153,7 +153,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Clock for FakeClock {
-        async fn log_time(&self, _: &TimeEntry) -> Result<String> {
+        async fn log_time(&self, _: &TimeEntry) -> Result<crate::clocks::Logged> {
             unreachable!()
         }
         async fn find_existing(&self, _: &TimeEntry) -> Result<Option<String>> {

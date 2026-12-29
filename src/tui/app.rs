@@ -10,7 +10,9 @@ use crate::boards::RemoteTask;
 use crate::config::models::{AppConfig, PendingEntry, PendingStore, Session};
 use crate::services::audit::{audit, clocks_of, entry_minutes, entry_minutes_of};
 use crate::services::pending::{PushReport, Times};
-use crate::services::projects::{clock_options_for, ClockOption, IntegrationKind};
+use crate::services::projects::{
+    clock_options_for, pending_affected_by_clock_unlink, ClockOption, IntegrationKind,
+};
 use crate::services::sessions::{build_session, first_board_for_project, resolve_project};
 use crate::tui::event::Event;
 use crate::tui::fmt::{count, day_label, day_label_long, short_minutes};
@@ -55,6 +57,8 @@ pub struct App {
     pub pending: PendingStore,
     pub session: Option<Session>,
     pub active_date: NaiveDate,
+    /// The calendar day at the last tick, to notice midnight.
+    calendar_day: NaiveDate,
 
     pub tab: Tab,
     pub today: TodayState,
@@ -90,6 +94,7 @@ impl App {
             pending: PendingStore::default(),
             session,
             active_date,
+            calendar_day: Local::now().date_naive(),
             tab: Tab::Today,
             today: TodayState::default(),
             projects: ProjectsState::default(),
@@ -213,7 +218,10 @@ impl App {
 
     pub fn on_event(&mut self, ev: Event) {
         match ev {
-            Event::Tick => self.tick(),
+            Event::Tick => {
+                self.tick();
+                self.follow_calendar(Local::now().date_naive());
+            }
             Event::Resize => {}
             Event::Key(key) => self.on_key(key),
             Event::Service(msg) => self.on_service(msg),
@@ -224,6 +232,22 @@ impl App {
         self.spinner.advance();
         if self.toast.as_ref().is_some_and(|t| t.is_expired()) {
             self.toast = None;
+        }
+    }
+
+    /// At midnight, moves on from "today" to the new day. A day picked on purpose stays,
+    /// and a running session keeps its start date until it is stopped.
+    fn follow_calendar(&mut self, now: NaiveDate) {
+        if now == self.calendar_day
+            || self.session.is_some()
+            || self.is_inflight(InflightKind::SetActiveDate)
+        {
+            return;
+        }
+        let was_today = self.active_date == self.calendar_day;
+        self.calendar_day = now;
+        if was_today {
+            self.set_date(now);
         }
     }
 
@@ -654,7 +678,6 @@ impl App {
                     draft.board_id.clone(),
                     draft.task.clone(),
                     Some(hhmm),
-                    None,
                     self.active_date,
                 );
                 self.modals.pop();
@@ -1139,12 +1162,25 @@ impl App {
         let Some((id, email, on_confirm)) = picked else {
             return;
         };
+        let mut body = vec![MessageLine::new(
+            LineKind::Normal,
+            format!("Removes {email} from the config and its token from the keyring, and unlinks it from every project."),
+        )];
+        if matches!(on_confirm, ConfirmAction::LogoutClock(_)) {
+            let affected = pending_affected_by_clock_unlink(&self.pending, id);
+            if !affected.is_empty() {
+                body.push(MessageLine::new(
+                    LineKind::Warn,
+                    format!(
+                        "{} still queued for it can't be pushed there afterwards.",
+                        count(affected.len(), "entry", "entries")
+                    ),
+                ));
+            }
+        }
         let confirm = Confirm {
             title: format!("Log out of {id}?"),
-            body: vec![MessageLine::new(
-                LineKind::Normal,
-                format!("Removes {email} from the config and its token from the keyring."),
-            )],
+            body,
             tone: Tone::Danger,
             verb: "log out",
             enter_confirms: false,
@@ -1553,6 +1589,12 @@ fn push_report_message(report: &PushReport, before: &PendingStore) -> Modal {
             ),
         ));
     }
+    for (idx, warning) in &report.warnings {
+        lines.push(MessageLine::new(
+            LineKind::Warn,
+            format!("{}: {warning}", label(*idx)),
+        ));
+    }
     for (idx, error) in &report.errors {
         lines.push(MessageLine::new(
             LineKind::Error,
@@ -1697,6 +1739,7 @@ fn submit_auth_form(
                 platform: platform.clone(),
                 base_url,
                 email,
+                workspace_id: None,
             };
             if crate::services::auth::duplicate_clock_exists(cfg, &cdraft) {
                 return Err("An integration with this platform/URL/email already exists.".into());
